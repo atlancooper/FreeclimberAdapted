@@ -1,0 +1,12 @@
+# Core runtime dependencies (Python 3.10 - 3.12 recommended)
+wxPython>=4.2.0
+numpy>=1.26.0
+pandas>=2.0.0
+scipy>=1.11.0
+matplotlib>=3.8.0
+opencv-python-headless>=4.8.0
+trackpy>=0.6.0
+ffmpeg-python>=0.2.0
+
+# Optional: only required if packaging standalone Windows .exe via PyInstaller
+# pyinstaller>=6.0.0

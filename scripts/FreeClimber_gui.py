@@ -1,0 +1,2267 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+## File name : FreeClimber_gui.py
+## Created by: Adam N. Spierer (modernized & localized v0.6.0)
+## Purpose   : Crisp HiDPI 1080p minimalist bilingual GUI wrapper for FreeClimber
+
+version = '0.6.1'
+doi = 'https://doi.org/10.1242/jeb.229377'
+
+import os
+import sys
+import time
+import argparse
+import threading
+import multiprocessing
+from datetime import datetime
+
+## Enable Windows Per-Monitor DPI Awareness v2 BEFORE importing wx (fixes blurry UI on HiDPI screens!)
+if os.name == 'nt':
+    try:
+        import ctypes
+        try:
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+## Prevent NoneType stdout/stderr crashes in PyInstaller --windowed (.exe) mode
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, 'w', encoding='utf-8')
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, 'w', encoding='utf-8')
+
+## Persist Matplotlib font cache in %LOCALAPPDATA%\FreeClimber so frozen .exe starts fast
+if getattr(sys, 'frozen', False):
+    try:
+        _mpl_cache = os.path.join(
+            os.environ.get('LOCALAPPDATA', os.path.expanduser('~')),
+            'FreeClimber', 'mplconfig',
+        )
+        os.makedirs(_mpl_cache, exist_ok=True)
+        os.environ['MPLCONFIGDIR'] = _mpl_cache
+    except Exception:
+        pass
+
+import wx
+
+## Ensure local scripts directory is importable (works both from source and PyInstaller)
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from i18n import tr, load_saved_language, save_language
+from ui_widgets import Theme, FlatButton, CardPanel, SpeedSummaryBar, VideoTrimTimeline, SplashFrame
+
+## Heavy scientific / plotting modules are loaded lazily while the SplashFrame is shown!
+matplotlib = None
+FigureCanvas = None
+Figure = None
+Rectangle = None
+detector = None
+parse_config_line = None
+export_trimmed_video = None
+FreeClimber_main = None
+_HEAVY_LOADED = False
+
+
+def _load_heavy_modules(progress_cb=None):
+    """Import heavy plotting & computer-vision dependencies (safe to run behind SplashFrame)."""
+    global matplotlib, FigureCanvas, Figure, Rectangle
+    global detector, parse_config_line, export_trimmed_video, FreeClimber_main, _HEAVY_LOADED
+    if _HEAVY_LOADED:
+        return
+
+    if progress_cb:
+        progress_cb(0.32, 'splash_mpl')
+    import matplotlib as _mpl
+    _mpl.use('WXAgg')
+    _mpl.rcParams['font.sans-serif'] = ['Microsoft YaHei', 'Segoe UI', 'SimHei', 'DejaVu Sans']
+    _mpl.rcParams['axes.unicode_minus'] = False
+    _mpl.rcParams['figure.facecolor'] = '#FFFFFF'
+    from matplotlib.backends.backend_wxagg import FigureCanvasWxAgg as _FigureCanvas
+    from matplotlib.figure import Figure as _Figure
+    from matplotlib.patches import Rectangle as _Rectangle
+    matplotlib = _mpl
+    FigureCanvas = _FigureCanvas
+    Figure = _Figure
+    Rectangle = _Rectangle
+
+    if progress_cb:
+        progress_cb(0.70, 'splash_det')
+    from detector import (
+        detector as _detector,
+        parse_config_line as _parse_config_line,
+        export_trimmed_video as _export_trimmed_video,
+    )
+    import FreeClimber_main as _FreeClimber_main
+    detector = _detector
+    parse_config_line = _parse_config_line
+    export_trimmed_video = _export_trimmed_video
+    FreeClimber_main = _FreeClimber_main
+
+    _HEAVY_LOADED = True
+    if progress_cb:
+        progress_cb(0.95, 'splash_ui')
+
+
+class VideoDropTarget(wx.FileDropTarget):
+    """Allow dragging and dropping a video or .cfg file onto the FreeClimber window."""
+    def __init__(self, frame):
+        super().__init__()
+        self.frame = frame
+
+    def OnDropFiles(self, x, y, filenames):
+        if not filenames:
+            return False
+        path = filenames[0]
+        if not os.path.isfile(path):
+            return False
+        if path.lower().endswith('.cfg'):
+            wx.CallAfter(self.frame.apply_config_file, path)
+        else:
+            wx.CallAfter(self.frame.open_video_path, path)
+        return True
+
+
+class ExportTrackingVideosDialog(wx.Dialog):
+    """Dialog allowing user to export Tracking-Overlay MP4 and/or Background-Free Dots-Only MP4."""
+
+    def __init__(self, parent, det, default_dir='', lang='zh'):
+        self.det = det
+        self.lang = lang
+        super().__init__(
+            parent,
+            title=tr('vid_dlg_title', lang),
+            size=parent.FromDIP(wx.Size(600, 340)),
+            style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
+        )
+        self.SetBackgroundColour(Theme.BG)
+        self._busy = False
+
+        panel = wx.Panel(self)
+        panel.SetBackgroundColour(Theme.BG)
+        vbox = wx.BoxSizer(wx.VERTICAL)
+        d = self.FromDIP
+
+        card = CardPanel(panel, pad=12)
+        lbl_desc = wx.StaticText(card, label=tr('vid_dlg_desc', lang))
+        lbl_desc.SetFont(Theme.font(9, bold=True))
+        lbl_desc.SetForegroundColour(Theme.TEXT)
+        card.body.Add(lbl_desc, 0, wx.BOTTOM, d(10))
+
+        self.chk_overlay = wx.CheckBox(card, label=tr('vid_chk_overlay', lang))
+        self.chk_overlay.SetFont(Theme.font(9))
+        self.chk_overlay.SetBackgroundColour(Theme.SURFACE)
+        self.chk_overlay.SetValue(True)
+        card.body.Add(self.chk_overlay, 0, wx.BOTTOM, d(8))
+
+        self.chk_dots = wx.CheckBox(card, label=tr('vid_chk_dots', lang))
+        self.chk_dots.SetFont(Theme.font(9))
+        self.chk_dots.SetBackgroundColour(Theme.SURFACE)
+        self.chk_dots.SetValue(True)
+        card.body.Add(self.chk_dots, 0, wx.BOTTOM, d(12))
+
+        # Trail length + output directory
+        tr_row = wx.BoxSizer(wx.HORIZONTAL)
+        lbl_tr = wx.StaticText(card, label=tr('vid_lbl_trail', lang))
+        lbl_tr.SetFont(Theme.font(9))
+        lbl_tr.SetForegroundColour(Theme.TEXT_SECONDARY)
+        self.spin_trail = wx.SpinCtrl(card, value='6', min=0, max=30, size=wx.Size(d(72), d(26)))
+        self.spin_trail.SetFont(Theme.font(9))
+        tr_row.Add(lbl_tr, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        tr_row.Add(self.spin_trail, 0, wx.ALIGN_CENTER_VERTICAL)
+        card.body.Add(tr_row, 0, wx.BOTTOM, d(10))
+
+        dir_row = wx.BoxSizer(wx.HORIZONTAL)
+        lbl_dir = wx.StaticText(card, label=tr('vid_lbl_outdir', lang))
+        lbl_dir.SetFont(Theme.font(9))
+        lbl_dir.SetForegroundColour(Theme.TEXT_SECONDARY)
+        self.txt_dir = wx.TextCtrl(card, value=default_dir or '')
+        self.txt_dir.SetFont(Theme.font(9))
+        btn_dir = FlatButton(card, label=tr('btn_dir', lang), variant='secondary', size=wx.Size(68, 28))
+        btn_dir.Bind(wx.EVT_BUTTON, self._on_browse_dir)
+        dir_row.Add(lbl_dir, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        dir_row.Add(self.txt_dir, 1, wx.EXPAND | wx.RIGHT, d(6))
+        dir_row.Add(btn_dir, 0, wx.ALIGN_CENTER_VERTICAL)
+        card.body.Add(dir_row, 0, wx.EXPAND | wx.BOTTOM, d(12))
+
+        self.gauge = wx.Gauge(card, range=100, size=(-1, d(14)))
+        self.lbl_status = wx.StaticText(card, label='')
+        self.lbl_status.SetFont(Theme.font(8.5))
+        self.lbl_status.SetForegroundColour(Theme.TEXT_MUTED)
+        card.body.Add(self.gauge, 0, wx.EXPAND | wx.BOTTOM, d(4))
+        card.body.Add(self.lbl_status, 0, wx.EXPAND)
+
+        vbox.Add(card, 1, wx.EXPAND | wx.ALL, d(12))
+
+        btn_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_export = FlatButton(panel, label=tr('vid_btn_export', lang), variant='primary', size=wx.Size(130, 32))
+        self.btn_close = FlatButton(panel, label=tr('batch_close', lang), variant='ghost', size=wx.Size(80, 32))
+        self.btn_export.Bind(wx.EVT_BUTTON, self._on_export)
+        self.btn_close.Bind(wx.EVT_BUTTON, lambda e: self.EndModal(wx.ID_CLOSE) if not self._busy else None)
+        btn_row.AddStretchSpacer(1)
+        btn_row.Add(self.btn_export, 0, wx.RIGHT, d(8))
+        btn_row.Add(self.btn_close, 0)
+        vbox.Add(btn_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, d(12))
+
+        panel.SetSizer(vbox)
+        self.CentreOnParent()
+
+    def _on_browse_dir(self, event):
+        with wx.DirDialog(self, tr('dlg_select_dir', self.lang), self.txt_dir.GetValue().strip()) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                self.txt_dir.SetValue(dlg.GetPath())
+
+    def _on_export(self, event):
+        if self._busy:
+            return
+        do_overlay = self.chk_overlay.GetValue()
+        do_dots = self.chk_dots.GetValue()
+        if not (do_overlay or do_dots):
+            wx.MessageBox(tr('vid_err_none', self.lang), tr('vid_dlg_title', self.lang), wx.OK | wx.ICON_WARNING, self)
+            return
+
+        out_dir = self.txt_dir.GetValue().strip()
+        if not out_dir:
+            return
+        os.makedirs(out_dir, exist_ok=True)
+        trail = int(self.spin_trail.GetValue())
+
+        self._busy = True
+        self.btn_export.Enable(False)
+        self.btn_close.Enable(False)
+        self.gauge.SetValue(0)
+
+        def _prog(cur, tot, key):
+            def _u():
+                if self:
+                    self.gauge.SetRange(max(1, tot))
+                    self.gauge.SetValue(min(cur, tot))
+                    self.lbl_status.SetLabel(tr(key, self.lang, cur=cur, tot=tot))
+            wx.CallAfter(_u)
+
+        def _worker():
+            outputs = []
+            try:
+                if do_overlay:
+                    p1 = os.path.join(out_dir, self.det.name + '.tracking_overlay.mp4')
+                    self.det.export_tracking_overlay_video(
+                        p1, trail_len=trail,
+                        progress_cb=lambda c, t: _prog(c, t, 'vid_prog_overlay'),
+                    )
+                    outputs.append(p1)
+                if do_dots:
+                    p2 = os.path.join(out_dir, self.det.name + '.dots_only.mp4')
+                    self.det.export_dots_only_video(
+                        p2, trail_len=trail, lang=self.lang,
+                        progress_cb=lambda c, t: _prog(c, t, 'vid_prog_dots'),
+                    )
+                    outputs.append(p2)
+                wx.CallAfter(self._on_done, outputs, None)
+            except Exception as exc:
+                wx.CallAfter(self._on_done, outputs, exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_done(self, outputs, err):
+        self._busy = False
+        self.btn_export.Enable(True)
+        self.btn_close.Enable(True)
+        if err is not None:
+            wx.MessageBox(str(err), tr('vid_dlg_title', self.lang), wx.OK | wx.ICON_ERROR, self)
+            return
+        self.lbl_status.SetLabel(tr('vid_done_title', self.lang))
+        wx.MessageBox(
+            tr('vid_done_body', self.lang, files='\n'.join(outputs)),
+            tr('vid_done_title', self.lang),
+            wx.OK | wx.ICON_INFORMATION,
+            self,
+        )
+
+
+class ExportImagesDialog(wx.Dialog):
+    """Dialog letting user pick exactly which HD (300/600 DPI) result photos & CSVs to export."""
+
+    IMAGE_KEYS = [
+        'summary_6panel',
+        'velocity_curve',
+        'check_frame',
+        'diagnostic',
+        'roi',
+        'processed',
+        'spot_check',
+    ]
+
+    def __init__(self, parent, det, current_frame, default_dir='', lang='zh'):
+        self.det = det
+        self.current_frame = current_frame
+        self.lang = lang
+        super().__init__(
+            parent,
+            title=tr('img_dlg_title', lang),
+            size=parent.FromDIP(wx.Size(620, 495)),
+            style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
+        )
+        self.SetBackgroundColour(Theme.BG)
+        self._busy = False
+
+        panel = wx.Panel(self)
+        panel.SetBackgroundColour(Theme.BG)
+        vbox = wx.BoxSizer(wx.VERTICAL)
+        d = self.FromDIP
+
+        card = CardPanel(panel, pad=12)
+
+        top_row = wx.BoxSizer(wx.HORIZONTAL)
+        lbl_desc = wx.StaticText(card, label=tr('img_dlg_desc', lang))
+        lbl_desc.SetFont(Theme.font(9, bold=True))
+        lbl_desc.SetForegroundColour(Theme.TEXT)
+        btn_all = FlatButton(card, label=tr('img_btn_all', lang), variant='ghost', size=wx.Size(58, 24))
+        btn_none = FlatButton(card, label=tr('img_btn_none', lang), variant='ghost', size=wx.Size(62, 24))
+        btn_all.Bind(wx.EVT_BUTTON, lambda e: self._set_all(True))
+        btn_none.Bind(wx.EVT_BUTTON, lambda e: self._set_all(False))
+        top_row.Add(lbl_desc, 1, wx.ALIGN_CENTER_VERTICAL)
+        top_row.Add(btn_all, 0, wx.RIGHT, d(4))
+        top_row.Add(btn_none, 0)
+        card.body.Add(top_row, 0, wx.EXPAND | wx.BOTTOM, d(8))
+
+        self.chk_map = {}
+        for key in self.IMAGE_KEYS:
+            lbl = tr('img_k_' + key, lang, f=current_frame)
+            cb = wx.CheckBox(card, label=lbl)
+            cb.SetFont(Theme.font(9))
+            cb.SetBackgroundColour(Theme.SURFACE)
+            cb.SetValue(key in ('summary_6panel', 'velocity_curve', 'check_frame', 'diagnostic'))
+            card.body.Add(cb, 0, wx.BOTTOM, d(6))
+            self.chk_map[key] = cb
+
+        div = wx.Panel(card, size=(-1, 1))
+        div.SetBackgroundColour(Theme.BORDER)
+        card.body.Add(div, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, d(6))
+
+        self.chk_csvs = wx.CheckBox(card, label=tr('img_chk_csvs', lang))
+        self.chk_csvs.SetFont(Theme.font(9))
+        self.chk_csvs.SetBackgroundColour(Theme.SURFACE)
+        self.chk_csvs.SetValue(True)
+        card.body.Add(self.chk_csvs, 0, wx.BOTTOM, d(10))
+
+        # DPI selector
+        dpi_row = wx.BoxSizer(wx.HORIZONTAL)
+        lbl_dpi = wx.StaticText(card, label=tr('img_lbl_dpi', lang))
+        lbl_dpi.SetFont(Theme.font(9))
+        lbl_dpi.SetForegroundColour(Theme.TEXT_SECONDARY)
+        self.choice_dpi = wx.Choice(card, choices=[tr('img_dpi_300', lang), tr('img_dpi_600', lang)])
+        self.choice_dpi.SetFont(Theme.font(9))
+        self.choice_dpi.SetSelection(0)
+        dpi_row.Add(lbl_dpi, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        dpi_row.Add(self.choice_dpi, 1, wx.EXPAND)
+        card.body.Add(dpi_row, 0, wx.EXPAND | wx.BOTTOM, d(8))
+
+        # Output dir
+        dir_row = wx.BoxSizer(wx.HORIZONTAL)
+        lbl_dir = wx.StaticText(card, label=tr('img_lbl_outdir', lang))
+        lbl_dir.SetFont(Theme.font(9))
+        lbl_dir.SetForegroundColour(Theme.TEXT_SECONDARY)
+        self.txt_dir = wx.TextCtrl(card, value=default_dir or '')
+        self.txt_dir.SetFont(Theme.font(9))
+        btn_dir = FlatButton(card, label=tr('btn_dir', lang), variant='secondary', size=wx.Size(68, 28))
+        btn_dir.Bind(wx.EVT_BUTTON, self._on_browse_dir)
+        dir_row.Add(lbl_dir, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        dir_row.Add(self.txt_dir, 1, wx.EXPAND | wx.RIGHT, d(6))
+        dir_row.Add(btn_dir, 0, wx.ALIGN_CENTER_VERTICAL)
+        card.body.Add(dir_row, 0, wx.EXPAND | wx.BOTTOM, d(10))
+
+        self.gauge = wx.Gauge(card, range=100, size=(-1, d(14)))
+        self.lbl_status = wx.StaticText(card, label='')
+        self.lbl_status.SetFont(Theme.font(8.5))
+        self.lbl_status.SetForegroundColour(Theme.TEXT_MUTED)
+        card.body.Add(self.gauge, 0, wx.EXPAND | wx.BOTTOM, d(4))
+        card.body.Add(self.lbl_status, 0, wx.EXPAND)
+
+        vbox.Add(card, 1, wx.EXPAND | wx.ALL, d(12))
+
+        btn_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_export = FlatButton(panel, label=tr('img_btn_export', lang), variant='primary', size=wx.Size(130, 32))
+        self.btn_close = FlatButton(panel, label=tr('batch_close', lang), variant='ghost', size=wx.Size(80, 32))
+        self.btn_export.Bind(wx.EVT_BUTTON, self._on_export)
+        self.btn_close.Bind(wx.EVT_BUTTON, lambda e: self.EndModal(wx.ID_CLOSE) if not self._busy else None)
+        btn_row.AddStretchSpacer(1)
+        btn_row.Add(self.btn_export, 0, wx.RIGHT, d(8))
+        btn_row.Add(self.btn_close, 0)
+        vbox.Add(btn_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, d(12))
+
+        panel.SetSizer(vbox)
+        self.CentreOnParent()
+
+    def _set_all(self, checked):
+        for cb in self.chk_map.values():
+            cb.SetValue(checked)
+
+    def _on_browse_dir(self, event):
+        with wx.DirDialog(self, tr('dlg_select_dir', self.lang), self.txt_dir.GetValue().strip()) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                self.txt_dir.SetValue(dlg.GetPath())
+
+    def _on_export(self, event):
+        if self._busy:
+            return
+        selected = [k for k, cb in self.chk_map.items() if cb.GetValue()]
+        save_csvs = self.chk_csvs.GetValue()
+        if not selected and not save_csvs:
+            wx.MessageBox(tr('img_err_none', self.lang), tr('img_dlg_title', self.lang), wx.OK | wx.ICON_WARNING, self)
+            return
+        out_dir = self.txt_dir.GetValue().strip()
+        if not out_dir:
+            return
+        dpi = 600 if self.choice_dpi.GetSelection() == 1 else 300
+
+        self._busy = True
+        self.btn_export.Enable(False)
+        self.btn_close.Enable(False)
+        self.gauge.SetValue(0)
+
+        def _prog(cur, tot, key):
+            def _u():
+                if self:
+                    self.gauge.SetRange(max(1, tot))
+                    self.gauge.SetValue(min(cur, tot))
+                    self.lbl_status.SetLabel(tr('img_prog', self.lang, cur=cur, tot=tot, key=key))
+            wx.CallAfter(_u)
+
+        def _worker():
+            try:
+                saved = self.det.export_hd_images(
+                    out_dir=out_dir,
+                    selected_keys=selected,
+                    dpi=dpi,
+                    check_frame=self.current_frame,
+                    lang=self.lang,
+                    save_csvs=save_csvs,
+                    progress_cb=_prog,
+                )
+                wx.CallAfter(self._on_done, out_dir, saved, None)
+            except Exception as exc:
+                wx.CallAfter(self._on_done, out_dir, [], exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_done(self, out_dir, saved, err):
+        self._busy = False
+        self.btn_export.Enable(True)
+        self.btn_close.Enable(True)
+        if err is not None:
+            wx.MessageBox(str(err), tr('img_dlg_title', self.lang), wx.OK | wx.ICON_ERROR, self)
+            return
+        self.lbl_status.SetLabel(tr('img_done_title', self.lang))
+        wx.MessageBox(
+            tr('img_done_body', self.lang, n=len(saved), out_dir=out_dir),
+            tr('img_done_title', self.lang),
+            wx.OK | wx.ICON_INFORMATION,
+            self,
+        )
+
+
+class BatchProcessDialog(wx.Dialog):
+    """Modern localized GUI dialog for running FreeClimber_main batch processing."""
+    def __init__(self, parent, default_cfg='', lang='zh'):
+        self.lang = lang
+        super().__init__(
+            parent,
+            title=tr('batch_title', lang),
+            size=parent.FromDIP(wx.Size(680, 500)),
+            style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
+        )
+        self._worker = None
+        self._stop_event = threading.Event()
+        self.SetBackgroundColour(Theme.BG)
+        d = self.FromDIP
+
+        panel = wx.Panel(self)
+        panel.SetBackgroundColour(Theme.BG)
+        vbox = wx.BoxSizer(wx.VERTICAL)
+
+        cfg_card = CardPanel(panel, pad=12)
+        cfg_row = wx.BoxSizer(wx.HORIZONTAL)
+        lbl_cfg = wx.StaticText(cfg_card, label=tr('batch_cfg_lbl', lang))
+        lbl_cfg.SetFont(Theme.font(9, bold=True))
+        lbl_cfg.SetForegroundColour(Theme.TEXT)
+        self.txt_cfg = wx.TextCtrl(cfg_card, value=default_cfg or '')
+        self.txt_cfg.SetFont(Theme.font(9))
+        btn_cfg = FlatButton(cfg_card, label=tr('batch_browse', lang), variant='secondary', size=wx.Size(78, 28))
+        btn_cfg.Bind(wx.EVT_BUTTON, self._on_browse_cfg)
+        cfg_row.Add(lbl_cfg, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        cfg_row.Add(self.txt_cfg, 1, wx.EXPAND | wx.RIGHT, d(8))
+        cfg_row.Add(btn_cfg, 0, wx.ALIGN_CENTER_VERTICAL)
+        cfg_card.body.Add(cfg_row, 0, wx.EXPAND)
+
+        self.radio_mode = wx.RadioBox(
+            cfg_card,
+            label=tr('batch_mode_box', lang),
+            choices=[
+                tr('batch_mode_all', lang),
+                tr('batch_mode_undone', lang),
+                tr('batch_mode_custom', lang),
+            ],
+            majorDimension=1,
+            style=wx.RA_SPECIFY_ROWS,
+        )
+        self.radio_mode.SetFont(Theme.font(9))
+        self.radio_mode.SetBackgroundColour(Theme.SURFACE)
+        self.radio_mode.Bind(wx.EVT_RADIOBOX, self._on_mode_change)
+        cfg_card.body.Add(self.radio_mode, 0, wx.EXPAND | wx.TOP, d(10))
+
+        prc_row = wx.BoxSizer(wx.HORIZONTAL)
+        lbl_prc = wx.StaticText(cfg_card, label=tr('batch_prc_lbl', lang))
+        lbl_prc.SetFont(Theme.font(9))
+        lbl_prc.SetForegroundColour(Theme.TEXT_SECONDARY)
+        self.txt_prc = wx.TextCtrl(cfg_card, value='')
+        self.txt_prc.SetFont(Theme.font(9))
+        self.txt_prc.Enable(False)
+        self.btn_prc = FlatButton(cfg_card, label=tr('batch_browse', lang), variant='secondary', size=wx.Size(78, 28))
+        self.btn_prc.Enable(False)
+        self.btn_prc.Bind(wx.EVT_BUTTON, self._on_browse_prc)
+        prc_row.Add(lbl_prc, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        prc_row.Add(self.txt_prc, 1, wx.EXPAND | wx.RIGHT, d(8))
+        prc_row.Add(self.btn_prc, 0, wx.ALIGN_CENTER_VERTICAL)
+        cfg_card.body.Add(prc_row, 0, wx.EXPAND | wx.TOP, d(8))
+
+        opt_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.chk_opt_plots = wx.CheckBox(cfg_card, label=tr('batch_opt_plots', lang))
+        self.chk_opt_plots.SetFont(Theme.font(8.5))
+        self.chk_opt_plots.SetBackgroundColour(Theme.SURFACE)
+        self.chk_concat = wx.CheckBox(cfg_card, label=tr('batch_concat', lang))
+        self.chk_concat.SetFont(Theme.font(8.5))
+        self.chk_concat.SetBackgroundColour(Theme.SURFACE)
+        self.chk_concat.SetValue(True)
+        opt_row.Add(self.chk_opt_plots, 0, wx.RIGHT, d(16))
+        opt_row.Add(self.chk_concat, 0)
+        cfg_card.body.Add(opt_row, 0, wx.TOP, d(10))
+
+        vbox.Add(cfg_card, 0, wx.EXPAND | wx.ALL, d(12))
+
+        log_card = CardPanel(panel, pad=12)
+        self.gauge = wx.Gauge(log_card, range=100, size=(-1, d(14)))
+        log_card.body.Add(self.gauge, 0, wx.EXPAND | wx.BOTTOM, d(8))
+
+        self.txt_log = wx.TextCtrl(log_card, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.HSCROLL)
+        self.txt_log.SetFont(Theme.font(8.5))
+        self.txt_log.SetBackgroundColour(Theme.SURFACE_ALT)
+        log_card.body.Add(self.txt_log, 1, wx.EXPAND)
+        vbox.Add(log_card, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, d(12))
+
+        btn_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_start = FlatButton(panel, label=tr('batch_start', lang), variant='primary', size=wx.Size(130, 32))
+        self.btn_stop = FlatButton(panel, label=tr('batch_stop', lang), variant='secondary', size=wx.Size(80, 32))
+        self.btn_stop.Enable(False)
+        self.btn_close = FlatButton(panel, label=tr('batch_close', lang), variant='ghost', size=wx.Size(80, 32))
+
+        self.btn_start.Bind(wx.EVT_BUTTON, self._on_start)
+        self.btn_stop.Bind(wx.EVT_BUTTON, self._on_stop)
+        self.btn_close.Bind(wx.EVT_BUTTON, self._on_close)
+
+        btn_row.AddStretchSpacer(1)
+        btn_row.Add(self.btn_start, 0, wx.RIGHT, d(8))
+        btn_row.Add(self.btn_stop, 0, wx.RIGHT, d(8))
+        btn_row.Add(self.btn_close, 0)
+        vbox.Add(btn_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, d(12))
+
+        panel.SetSizer(vbox)
+        self.Bind(wx.EVT_CLOSE, self._on_close)
+        self.CentreOnParent()
+
+    def _on_browse_cfg(self, event):
+        with wx.FileDialog(
+            self, tr('dlg_open_cfg', self.lang), "", "",
+            "Config files (*.cfg)|*.cfg|All files (*.*)|*.*",
+            wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+        ) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                self.txt_cfg.SetValue(dlg.GetPath())
+
+    def _on_browse_prc(self, event):
+        with wx.FileDialog(
+            self, tr('dlg_open_prc', self.lang), "", "",
+            "Process files (*.prc)|*.prc|All files (*.*)|*.*",
+            wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+        ) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                self.txt_prc.SetValue(dlg.GetPath())
+
+    def _on_mode_change(self, event):
+        is_custom = (self.radio_mode.GetSelection() == 2)
+        self.txt_prc.Enable(is_custom)
+        self.btn_prc.Enable(is_custom)
+
+    def _append_log(self, text):
+        self.txt_log.AppendText(text + '\n')
+
+    def _on_progress(self, current, total, msg):
+        def _update():
+            if not self:
+                return
+            if total > 0:
+                self.gauge.SetRange(total)
+                self.gauge.SetValue(min(current, total))
+            self._append_log(msg)
+        wx.CallAfter(_update)
+
+    def _on_start(self, event):
+        cfg_path = self.txt_cfg.GetValue().strip()
+        if not cfg_path or not os.path.isfile(cfg_path):
+            wx.MessageBox(tr('batch_missing_cfg', self.lang), tr('batch_title', self.lang), wx.OK | wx.ICON_WARNING, self)
+            return
+
+        sel = self.radio_mode.GetSelection()
+        mode = ('all', 'undone', 'custom')[sel]
+        custom_file = self.txt_prc.GetValue().strip() if mode == 'custom' else None
+        if mode == 'custom' and (not custom_file or not os.path.isfile(custom_file)):
+            wx.MessageBox(tr('batch_missing_prc', self.lang), tr('batch_title', self.lang), wx.OK | wx.ICON_WARNING, self)
+            return
+
+        opt_plots = self.chk_opt_plots.GetValue()
+        no_concat = not self.chk_concat.GetValue()
+
+        self.txt_log.Clear()
+        self.gauge.SetValue(0)
+        self._stop_event.clear()
+        self.btn_start.Enable(False)
+        self.btn_stop.Enable(True)
+
+        def _run():
+            try:
+                summary = FreeClimber_main.run_batch(
+                    config_file=cfg_path,
+                    mode=mode,
+                    custom_file=custom_file,
+                    optimization_plots=opt_plots,
+                    no_concat=no_concat,
+                    progress_cb=self._on_progress,
+                    stop_event=self._stop_event,
+                )
+                if summary.get('results_path'):
+                    self._on_progress(summary['total'], summary['total'],
+                                      "results.csv -> %s" % summary['results_path'])
+            except Exception as exc:
+                wx.CallAfter(self._append_log, "ERROR: %s" % exc)
+            finally:
+                def _done():
+                    if self:
+                        self.btn_start.Enable(True)
+                        self.btn_stop.Enable(False)
+                wx.CallAfter(_done)
+
+        self._worker = threading.Thread(target=_run, daemon=True)
+        self._worker.start()
+
+    def _on_stop(self, event):
+        self._stop_event.set()
+        self._append_log(tr('batch_stopping', self.lang))
+        self.btn_stop.Enable(False)
+
+    def _on_close(self, event):
+        if self._worker and self._worker.is_alive():
+            self._stop_event.set()
+        self.EndModal(wx.ID_CLOSE)
+
+
+class App(wx.App):
+    '''Show minimalist SplashFrame immediately, load heavy modules in background, then open main_gui.'''
+    def OnInit(self):
+        lang = load_saved_language(default='en')
+        self.splash = SplashFrame(
+            version_str=version,
+            subtitle_text=tr('splash_sub', lang),
+            init_status=tr('splash_init', lang),
+        )
+        self.splash.Show(True)
+        self.splash.Update()
+
+        def _prog(frac, msg_key):
+            if self.splash:
+                wx.CallAfter(self.splash.set_progress, frac, tr(msg_key, lang))
+
+        def _loader():
+            try:
+                _load_heavy_modules(progress_cb=_prog)
+                wx.CallAfter(self._launch_main, None)
+            except Exception as exc:
+                wx.CallAfter(self._launch_main, exc)
+
+        threading.Thread(target=_loader, daemon=True).start()
+        return True
+
+    def _launch_main(self, error):
+        if error is not None:
+            if self.splash:
+                self.splash.finish_and_close()
+                self.splash = None
+            wx.MessageBox(
+                "Failed to initialize FreeClimber:\n\n%s" % error,
+                "Startup Error",
+                wx.OK | wx.ICON_ERROR,
+            )
+            self.ExitMainLoop()
+            return
+
+        if self.splash:
+            self.splash.set_progress(1.0, tr('splash_ui', load_saved_language(default='en')))
+            wx.YieldIfNeeded()
+
+        frame = create(None, file_name)
+        self.SetTopWindow(frame)
+        frame.Show(True)
+        frame.Raise()
+
+        if self.splash:
+            self.splash.finish_and_close()
+            self.splash = None
+
+
+class main_gui(wx.Frame):
+    '''Crisp 1920x1080 HiDPI minimalist bilingual FreeClimber GUI with live results scrubbing & exports.'''
+
+    def __init__(self, parent, file_path):
+        _load_heavy_modules()
+        self.args = args
+        self.lang = load_saved_language(default='en')
+
+        self.detector = None
+        self.loaded_video_file = None
+        self.video_file = file_path if (file_path and os.path.isfile(file_path)) else None
+        self.file_suffix = ''
+        self.folder = ''
+        self.name = ''
+        self.name_noext = ''
+        self.last_saved_cfg = ''
+        self._busy = False
+        self._view_mode = 'welcome'  # 'welcome' | 'roi' | 'results'
+        self._has_results = False
+        self._results_artists = None
+
+        ## Visual trim & scrub state
+        self.crop_0 = 0
+        self.crop_n = 0
+        self.current_frame = 0
+        self._playing = False
+
+        ## ROI interaction & blitting state
+        self.pressed = False
+        self._roi_mode = False
+        self._roi_bg = None
+        self._preview_im = None
+        self.rect = None
+        self.axes = []
+        self.x0, self.y0, self.x1, self.y1 = 0, 0, 0, 0
+
+        ## Crisp 1920x1080 target window size (clamped gracefully to monitor usable area)
+        try:
+            area = wx.Display(0).GetClientArea()
+            win_w = min(1920, area.width)
+            win_h = min(1080, area.height)
+        except Exception:
+            win_w, win_h = 1920, 1080
+
+        super().__init__(
+            parent,
+            title=tr('app_title', self.lang, version=version),
+            size=wx.Size(win_w, win_h),
+            style=wx.DEFAULT_FRAME_STYLE,
+        )
+        self.SetMinSize(self.FromDIP(wx.Size(1020, 660)))
+        self.SetBackgroundColour(Theme.BG)
+
+        self._build_ui()
+
+        ## Connect Matplotlib & cursor events ONCE
+        self.canvas.Bind(wx.EVT_ENTER_WINDOW, self.ChangeCursor)
+        self.canvas.mpl_connect('button_press_event', self.draw_rectangle)
+        self.canvas.mpl_connect('button_release_event', self.on_release)
+        self.canvas.mpl_connect('motion_notify_event', self.on_motion)
+        self.canvas.mpl_connect('draw_event', self._on_canvas_draw)
+
+        ## Playback timer
+        self._play_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self._on_play_tick, self._play_timer)
+        self.Bind(wx.EVT_CLOSE, self._on_frame_close)
+
+        ## Drag-and-drop support
+        self.SetDropTarget(VideoDropTarget(self))
+
+        ## Parameter registry
+        self.numeric_controls = [
+            ('x', self.input_x),
+            ('y', self.input_y),
+            ('w', self.input_w),
+            ('h', self.input_h),
+            ('check_frame', self.input_check_frame),
+            ('blank_0', self.input_blank_0),
+            ('blank_n', self.input_blank_n),
+            ('threshold', self.input_threshold),
+            ('diameter', self.input_diameter),
+            ('minmass', self.input_minmass),
+            ('maxsize', self.input_maxsize),
+            ('ecc_low', self.input_ecc_low),
+            ('ecc_high', self.input_ecc_high),
+            ('vials', self.input_vials),
+            ('window', self.input_window),
+            ('pixel_to_cm', self.input_pixel_to_cm),
+            ('frame_rate', self.input_frame_rate),
+            ('vial_id_vars', self.input_vial_id_vars),
+            ('outlier_TB', self.input_outlier_TB),
+            ('outlier_LR', self.input_outlier_LR),
+        ]
+        self.string_controls = [
+            ('naming_convention', self.input_naming_convention),
+            ('path_project', self.input_path_project),
+        ]
+        self.bool_controls = [
+            ('convert_to_cm_sec', self.input_convert_to_cm_sec),
+            ('trim_outliers', self.input_checkBox_trim_outliers),
+        ]
+
+        self.apply_language()
+        self._set_busy(False)
+        self.Centre()
+
+        if self.video_file:
+            self.load_video(force_decode=True)
+        else:
+            self._show_welcome_canvas()
+            self.status_bar.SetStatusText(tr('status_ready', self.lang), 0)
+
+    def _t(self, key, **kwargs):
+        return tr(key, self.lang, **kwargs)
+
+    # ------------------------------------------------------------------
+    # Modern HiDPI UI Construction
+    # ------------------------------------------------------------------
+    def _make_input(self, parent, value='', width=68):
+        ctrl = wx.TextCtrl(parent, value=value, size=self.FromDIP(wx.Size(width, 25)), style=wx.TE_PROCESS_ENTER)
+        ctrl.SetFont(Theme.font(9))
+        return ctrl
+
+    def _make_label(self, parent, text=''):
+        lbl = wx.StaticText(parent, label=text)
+        lbl.SetFont(Theme.font(8.5))
+        lbl.SetForegroundColour(Theme.TEXT_SECONDARY)
+        lbl.SetBackgroundColour(Theme.SURFACE)
+        return lbl
+
+    def _add_field_row(self, card, lbl_ctrl, right_widget, tip_key=None):
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(lbl_ctrl, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, self.FromDIP(8))
+        row.Add(right_widget, 0, wx.ALIGN_CENTER_VERTICAL)
+        card.body.Add(row, 0, wx.EXPAND | wx.BOTTOM, self.FromDIP(6))
+        if tip_key:
+            self._tooltip_bindings.append((lbl_ctrl, tip_key))
+            if isinstance(right_widget, wx.Window):
+                self._tooltip_bindings.append((right_widget, tip_key))
+
+    def _build_ui(self):
+        self._tooltip_bindings = []
+        d = self.FromDIP
+        root = wx.BoxSizer(wx.VERTICAL)
+
+        # ---- Top Header Bar ----
+        header = wx.Panel(self)
+        header.SetBackgroundColour(Theme.SURFACE)
+        header_sizer = wx.BoxSizer(wx.HORIZONTAL)
+
+        brand_col = wx.BoxSizer(wx.VERTICAL)
+        brand_row = wx.BoxSizer(wx.HORIZONTAL)
+        lbl_brand = wx.StaticText(header, label='FreeClimber')
+        lbl_brand.SetFont(Theme.font(13, bold=True))
+        lbl_brand.SetForegroundColour(Theme.TEXT)
+        lbl_ver = wx.StaticText(header, label='  v%s' % version)
+        lbl_ver.SetFont(Theme.font(8.5, bold=True))
+        lbl_ver.SetForegroundColour(Theme.ACCENT)
+        lbl_credit = wx.StaticText(header, label='  ·  adapted by Zhenyu')
+        lbl_credit.SetFont(Theme.font(8.5))
+        lbl_credit.SetForegroundColour(Theme.TEXT_MUTED)
+        brand_row.Add(lbl_brand, 0, wx.ALIGN_BOTTOM)
+        brand_row.Add(lbl_ver, 0, wx.ALIGN_BOTTOM | wx.BOTTOM, d(2))
+        brand_row.Add(lbl_credit, 0, wx.ALIGN_BOTTOM | wx.BOTTOM, d(2))
+
+        self.lbl_subtitle = wx.StaticText(header, label='')
+        self.lbl_subtitle.SetFont(Theme.font(8.5))
+        self.lbl_subtitle.SetForegroundColour(Theme.TEXT_MUTED)
+
+        brand_col.Add(brand_row, 0)
+        brand_col.Add(self.lbl_subtitle, 0, wx.TOP, d(1))
+        header_sizer.Add(brand_col, 1, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, d(16))
+
+        self.button_browse_video = FlatButton(header, variant='primary', size=wx.Size(96, 32))
+        self.button_load_config = FlatButton(header, variant='secondary', size=wx.Size(92, 32))
+        self.button_store_parameters = FlatButton(header, variant='secondary', size=wx.Size(92, 32))
+        self.button_batch_process = FlatButton(header, variant='secondary', size=wx.Size(96, 32))
+        self.button_lang = FlatButton(header, variant='pill', size=wx.Size(64, 30))
+
+        self.button_browse_video.Bind(wx.EVT_BUTTON, self.OnButton_Browse)
+        self.button_load_config.Bind(wx.EVT_BUTTON, self.OnButton_LoadConfig)
+        self.button_store_parameters.Bind(wx.EVT_BUTTON, self.OnButton_strParButton)
+        self.button_batch_process.Bind(wx.EVT_BUTTON, self.OnButton_BatchProcess)
+        self.button_lang.Bind(wx.EVT_BUTTON, self.OnButton_ToggleLang)
+
+        for btn in (self.button_browse_video, self.button_load_config,
+                    self.button_store_parameters, self.button_batch_process):
+            header_sizer.Add(btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        header_sizer.Add(self.button_lang, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT | wx.RIGHT, d(8))
+
+        header.SetSizer(header_sizer)
+        header.SetMinSize(wx.Size(-1, d(58)))
+        root.Add(header, 0, wx.EXPAND)
+
+        hdr_div = wx.Panel(self, size=(-1, 1))
+        hdr_div.SetBackgroundColour(Theme.BORDER)
+        root.Add(hdr_div, 0, wx.EXPAND)
+
+        # ---- Main Workspace: Left Sidebar + Right Stage ----
+        workspace = wx.BoxSizer(wx.HORIZONTAL)
+
+        left_col = wx.Panel(self)
+        left_col.SetBackgroundColour(Theme.BG)
+        sb_w = d(356)
+        left_col.SetMinSize(wx.Size(sb_w, -1))
+        left_col.SetMaxSize(wx.Size(sb_w, -1))
+        left_sizer = wx.BoxSizer(wx.VERTICAL)
+
+        self.sidebar = wx.ScrolledWindow(left_col, style=wx.VSCROLL)
+        self.sidebar.SetBackgroundColour(Theme.BG)
+        self.sidebar.SetScrollRate(0, d(18))
+        sb_sizer = wx.BoxSizer(wx.VERTICAL)
+
+        # Card 1: Calibration & FPS
+        self.card_cal = CardPanel(self.sidebar, title='', pad=10)
+        self.lbl_px_cm = self._make_label(self.card_cal)
+        self.input_pixel_to_cm = self._make_input(self.card_cal, '1', 84)
+        self._add_field_row(self.card_cal, self.lbl_px_cm, self.input_pixel_to_cm, 'tip_px_cm')
+
+        self.lbl_fps = self._make_label(self.card_cal)
+        self.input_frame_rate = self._make_input(self.card_cal, '25', 84)
+        self.input_frame_rate.Bind(wx.EVT_TEXT, self._on_fps_edited)
+        self._add_field_row(self.card_cal, self.lbl_fps, self.input_frame_rate, 'tip_fps')
+
+        self.input_convert_to_cm_sec = wx.CheckBox(self.card_cal, label='')
+        self.input_convert_to_cm_sec.SetFont(Theme.font(8.5))
+        self.input_convert_to_cm_sec.SetBackgroundColour(Theme.SURFACE)
+        self.card_cal.body.Add(self.input_convert_to_cm_sec, 0, wx.TOP, d(2))
+        self._tooltip_bindings.append((self.input_convert_to_cm_sec, 'tip_cm_sec'))
+        sb_sizer.Add(self.card_cal, 0, wx.EXPAND | wx.BOTTOM, d(10))
+
+        # Card 2: ROI
+        self.card_roi = CardPanel(self.sidebar, title='', pad=10)
+        self.lbl_roi_hint = wx.StaticText(self.card_roi, label='')
+        self.lbl_roi_hint.SetFont(Theme.font(8))
+        self.lbl_roi_hint.SetForegroundColour(Theme.TEXT_MUTED)
+        self.lbl_roi_hint.SetBackgroundColour(Theme.SURFACE)
+        self.card_roi.body.Add(self.lbl_roi_hint, 0, wx.BOTTOM, d(6))
+
+        roi_grid = wx.FlexGridSizer(2, 4, d(6), d(6))
+        roi_grid.AddGrowableCol(1, 1)
+        roi_grid.AddGrowableCol(3, 1)
+        self.lbl_x = self._make_label(self.card_roi)
+        self.input_x = self._make_input(self.card_roi, '0', 60)
+        self.lbl_y = self._make_label(self.card_roi)
+        self.input_y = self._make_input(self.card_roi, '0', 60)
+        self.lbl_w = self._make_label(self.card_roi)
+        self.input_w = self._make_input(self.card_roi, '0', 60)
+        self.lbl_h = self._make_label(self.card_roi)
+        self.input_h = self._make_input(self.card_roi, '0', 60)
+        for ctrl in (self.input_x, self.input_y, self.input_w, self.input_h):
+            ctrl.Bind(wx.EVT_TEXT_ENTER, self._on_roi_text_commit)
+            ctrl.Bind(wx.EVT_KILL_FOCUS, self._on_roi_text_focus_lost)
+        for w_item in (self.lbl_x, self.input_x, self.lbl_y, self.input_y,
+                       self.lbl_w, self.input_w, self.lbl_h, self.input_h):
+            flag = wx.ALIGN_CENTER_VERTICAL if isinstance(w_item, wx.StaticText) else wx.EXPAND
+            roi_grid.Add(w_item, 0, flag)
+        self.card_roi.body.Add(roi_grid, 0, wx.EXPAND | wx.BOTTOM, d(6))
+
+        self.checkBox_fixed_ROI = wx.CheckBox(self.card_roi, label='')
+        self.checkBox_fixed_ROI.SetFont(Theme.font(8.5))
+        self.checkBox_fixed_ROI.SetBackgroundColour(Theme.SURFACE)
+        self.card_roi.body.Add(self.checkBox_fixed_ROI, 0)
+        self._tooltip_bindings.append((self.checkBox_fixed_ROI, 'tip_fixed_roi'))
+        sb_sizer.Add(self.card_roi, 0, wx.EXPAND | wx.BOTTOM, d(10))
+
+        # Card 3: Spot Detection
+        self.card_spot = CardPanel(self.sidebar, title='', pad=10)
+        self.lbl_diameter = self._make_label(self.card_spot)
+        self.input_diameter = self._make_input(self.card_spot, '7', 84)
+        self._add_field_row(self.card_spot, self.lbl_diameter, self.input_diameter, 'tip_diameter')
+
+        self.lbl_maxsize = self._make_label(self.card_spot)
+        self.input_maxsize = self._make_input(self.card_spot, '11', 84)
+        self._add_field_row(self.card_spot, self.lbl_maxsize, self.input_maxsize, 'tip_maxsize')
+
+        self.lbl_minmass = self._make_label(self.card_spot)
+        self.input_minmass = self._make_input(self.card_spot, '100', 84)
+        self._add_field_row(self.card_spot, self.lbl_minmass, self.input_minmass, 'tip_minmass')
+
+        self.lbl_threshold = self._make_label(self.card_spot)
+        self.input_threshold = self._make_input(self.card_spot, '"auto"', 84)
+        self._add_field_row(self.card_spot, self.lbl_threshold, self.input_threshold, 'tip_threshold')
+
+        self.lbl_ecc = self._make_label(self.card_spot)
+        ecc_pair = wx.BoxSizer(wx.HORIZONTAL)
+        self.input_ecc_low = self._make_input(self.card_spot, '0', 46)
+        dash = self._make_label(self.card_spot, '–')
+        self.input_ecc_high = self._make_input(self.card_spot, '1', 46)
+        ecc_pair.Add(self.input_ecc_low, 0, wx.RIGHT, d(4))
+        ecc_pair.Add(dash, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(4))
+        ecc_pair.Add(self.input_ecc_high, 0)
+        row_ecc = wx.BoxSizer(wx.HORIZONTAL)
+        row_ecc.Add(self.lbl_ecc, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        row_ecc.Add(ecc_pair, 0, wx.ALIGN_CENTER_VERTICAL)
+        self.card_spot.body.Add(row_ecc, 0, wx.EXPAND)
+        self._tooltip_bindings.append((self.lbl_ecc, 'tip_ecc'))
+        self._tooltip_bindings.append((self.input_ecc_low, 'tip_ecc'))
+        self._tooltip_bindings.append((self.input_ecc_high, 'tip_ecc'))
+        sb_sizer.Add(self.card_spot, 0, wx.EXPAND | wx.BOTTOM, d(10))
+
+        # Card 4: Analysis & Filtering
+        self.card_ana = CardPanel(self.sidebar, title='', pad=10)
+        self.lbl_vials = self._make_label(self.card_ana)
+        self.input_vials = self._make_input(self.card_ana, '1', 84)
+        self._add_field_row(self.card_ana, self.lbl_vials, self.input_vials, 'tip_vials')
+
+        self.lbl_window = self._make_label(self.card_ana)
+        self.input_window = self._make_input(self.card_ana, '50', 84)
+        self._add_field_row(self.card_ana, self.lbl_window, self.input_window, 'tip_window')
+
+        self.lbl_bg_frames = self._make_label(self.card_ana)
+        bg_pair = wx.BoxSizer(wx.HORIZONTAL)
+        self.input_blank_0 = self._make_input(self.card_ana, '0', 46)
+        bg_dash = self._make_label(self.card_ana, '–')
+        self.input_blank_n = self._make_input(self.card_ana, '0', 46)
+        bg_pair.Add(self.input_blank_0, 0, wx.RIGHT, d(4))
+        bg_pair.Add(bg_dash, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(4))
+        bg_pair.Add(self.input_blank_n, 0)
+        row_bg = wx.BoxSizer(wx.HORIZONTAL)
+        row_bg.Add(self.lbl_bg_frames, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        row_bg.Add(bg_pair, 0, wx.ALIGN_CENTER_VERTICAL)
+        self.card_ana.body.Add(row_bg, 0, wx.EXPAND | wx.BOTTOM, d(6))
+        self._tooltip_bindings.append((self.lbl_bg_frames, 'tip_bg_frames'))
+
+        self.lbl_check_frame = self._make_label(self.card_ana)
+        self.input_check_frame = self._make_input(self.card_ana, '0', 84)
+        self.input_check_frame.Bind(wx.EVT_TEXT, self._on_check_frame_edited)
+        self._add_field_row(self.card_ana, self.lbl_check_frame, self.input_check_frame, 'tip_check_frame')
+
+        self.input_checkBox_trim_outliers = wx.CheckBox(self.card_ana, label='')
+        self.input_checkBox_trim_outliers.SetFont(Theme.font(8.5))
+        self.input_checkBox_trim_outliers.SetBackgroundColour(Theme.SURFACE)
+        self.card_ana.body.Add(self.input_checkBox_trim_outliers, 0, wx.BOTTOM, d(4))
+        self._tooltip_bindings.append((self.input_checkBox_trim_outliers, 'tip_trim_outliers'))
+
+        out_row = wx.BoxSizer(wx.HORIZONTAL)
+        lbl_tb = self._make_label(self.card_ana, 'TB:')
+        self.input_outlier_TB = self._make_input(self.card_ana, '1', 50)
+        lbl_lr = self._make_label(self.card_ana, 'LR:')
+        self.input_outlier_LR = self._make_input(self.card_ana, '3', 50)
+        out_row.Add(lbl_tb, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(4))
+        out_row.Add(self.input_outlier_TB, 0, wx.RIGHT, d(12))
+        out_row.Add(lbl_lr, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(4))
+        out_row.Add(self.input_outlier_LR, 0)
+        self.card_ana.body.Add(out_row, 0, wx.LEFT, d(18))
+        sb_sizer.Add(self.card_ana, 0, wx.EXPAND | wx.BOTTOM, d(10))
+
+        # Card 5: Naming & Project
+        self.card_proj = CardPanel(self.sidebar, title='', pad=10)
+        self.lbl_naming = self._make_label(self.card_proj)
+        self.card_proj.body.Add(self.lbl_naming, 0, wx.BOTTOM, d(3))
+        self.input_naming_convention = self._make_input(self.card_proj, '', 200)
+        self.card_proj.body.Add(self.input_naming_convention, 0, wx.EXPAND | wx.BOTTOM, d(6))
+        self._tooltip_bindings.append((self.lbl_naming, 'tip_naming'))
+        self._tooltip_bindings.append((self.input_naming_convention, 'tip_naming'))
+
+        self.lbl_vial_vars = self._make_label(self.card_proj)
+        self.input_vial_id_vars = self._make_input(self.card_proj, '2', 64)
+        self._add_field_row(self.card_proj, self.lbl_vial_vars, self.input_vial_id_vars, 'tip_vial_vars')
+
+        self.lbl_project = self._make_label(self.card_proj)
+        self.card_proj.body.Add(self.lbl_project, 0, wx.BOTTOM, d(3))
+        proj_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.input_path_project = self._make_input(self.card_proj, '', 160)
+        self.button_browse_proj = FlatButton(self.card_proj, variant='secondary', size=wx.Size(58, 26))
+        self.button_browse_proj.Bind(wx.EVT_BUTTON, self._on_browse_project_dir)
+        proj_row.Add(self.input_path_project, 1, wx.EXPAND | wx.RIGHT, d(6))
+        proj_row.Add(self.button_browse_proj, 0, wx.ALIGN_CENTER_VERTICAL)
+        self.card_proj.body.Add(proj_row, 0, wx.EXPAND)
+        self._tooltip_bindings.append((self.lbl_project, 'tip_project'))
+        self._tooltip_bindings.append((self.input_path_project, 'tip_project'))
+        sb_sizer.Add(self.card_proj, 0, wx.EXPAND | wx.BOTTOM, d(4))
+
+        self.sidebar.SetSizer(sb_sizer)
+        left_sizer.Add(self.sidebar, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, d(10))
+
+        # Pinned Action Card at bottom of sidebar
+        action_card = CardPanel(left_col, pad=10)
+        self.checkBox_save_test_files = wx.CheckBox(action_card, label='')
+        self.checkBox_save_test_files.SetFont(Theme.font(8.2))
+        self.checkBox_save_test_files.SetBackgroundColour(Theme.SURFACE)
+        self.checkBox_save_test_files.SetValue(False)
+        action_card.body.Add(self.checkBox_save_test_files, 0, wx.BOTTOM, d(8))
+        self._tooltip_bindings.append((self.checkBox_save_test_files, 'tip_save_on_test'))
+
+        self.button_test_parameters = FlatButton(action_card, variant='primary', size=wx.Size(-1, 36))
+        self.button_test_parameters.Bind(wx.EVT_BUTTON, self.OnButton_testParButton)
+        action_card.body.Add(self.button_test_parameters, 0, wx.EXPAND | wx.BOTTOM, d(6))
+
+        # View switcher row: Back to ROI / Back to Results
+        view_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.button_reload_video = FlatButton(action_card, variant='secondary', size=wx.Size(-1, 30))
+        self.button_reload_video.Bind(wx.EVT_BUTTON, self.OnButton_LoadVideo)
+        self.button_view_results = FlatButton(action_card, variant='accent_soft', size=wx.Size(-1, 30))
+        self.button_view_results.Bind(wx.EVT_BUTTON, self.OnButton_ViewResults)
+        self.button_view_results.Hide()
+        self._tooltip_bindings.append((self.button_view_results, 'tip_view_results'))
+        view_row.Add(self.button_reload_video, 1, wx.EXPAND)
+        view_row.Add(self.button_view_results, 1, wx.EXPAND | wx.LEFT, d(6))
+        action_card.body.Add(view_row, 0, wx.EXPAND)
+        self._action_card = action_card
+
+        left_sizer.Add(action_card, 0, wx.EXPAND | wx.ALL, d(10))
+        left_col.SetSizer(left_sizer)
+        workspace.Add(left_col, 0, wx.EXPAND)
+
+        # ---- Right Main Stage: Speed Summary Bar (Results mode) + Canvas Card + Visual Timeline Card ----
+        self._right_col = wx.Panel(self)
+        self._right_col.SetBackgroundColour(Theme.BG)
+        self._right_sizer = wx.BoxSizer(wx.VERTICAL)
+
+        # Speed Summary & Export Bar (visible in Results mode!)
+        self.speed_bar = SpeedSummaryBar(
+            self._right_col,
+            on_copy=self._on_copy_speeds,
+            on_export_imgs=self._on_open_export_images,
+            on_export_vids=self._on_open_export_videos,
+            on_height_change=self._refit_results_canvas,
+        )
+        self._tooltip_bindings.append((self.speed_bar.btn_export_imgs, 'tip_export_hd_imgs'))
+        self._tooltip_bindings.append((self.speed_bar.btn_export_vids, 'tip_export_track_vids'))
+        self.speed_bar.Hide()
+        self._right_sizer.Add(self.speed_bar, 0, wx.EXPAND | wx.TOP | wx.RIGHT, d(10))
+
+        # Canvas Card
+        self.canvas_card = CardPanel(self._right_col, pad=8)
+        self.figure = Figure(dpi=100, facecolor='#FFFFFF')
+        self.canvas = FigureCanvas(self.canvas_card, -1, self.figure)
+        self.canvas_card.body.Add(self.canvas, 1, wx.EXPAND)
+        self._right_sizer.Add(self.canvas_card, 1, wx.EXPAND | wx.TOP | wx.RIGHT | wx.BOTTOM, d(10))
+
+        # Visual Video Timeline & Trimmer Card (stays active in BOTH ROI and Results views!)
+        self.timeline_card = CardPanel(self._right_col, pad=10)
+
+        tl_top = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_play = FlatButton(self.timeline_card, variant='primary', size=wx.Size(74, 28))
+        self.btn_prev = FlatButton(self.timeline_card, label='◀', variant='secondary', size=wx.Size(32, 28))
+        self.btn_next = FlatButton(self.timeline_card, label='▶', variant='secondary', size=wx.Size(32, 28))
+        self.btn_play.Bind(wx.EVT_BUTTON, self._on_toggle_play)
+        self.btn_prev.Bind(wx.EVT_BUTTON, lambda e: self._step_frame(-1))
+        self.btn_next.Bind(wx.EVT_BUTTON, lambda e: self._step_frame(1))
+
+        self.lbl_cur_frame = wx.StaticText(self.timeline_card, label='')
+        self.lbl_cur_frame.SetFont(Theme.font(8.5, bold=True))
+        self.lbl_cur_frame.SetForegroundColour(Theme.TEXT)
+        self.lbl_cur_frame.SetBackgroundColour(Theme.SURFACE)
+
+        self.lbl_clip_range = wx.StaticText(self.timeline_card, label='')
+        self.lbl_clip_range.SetFont(Theme.font(8.5, bold=True))
+        self.lbl_clip_range.SetForegroundColour(Theme.ACCENT)
+        self.lbl_clip_range.SetBackgroundColour(Theme.SURFACE)
+
+        self.btn_set_check = FlatButton(self.timeline_card, variant='secondary', size=wx.Size(96, 28))
+        self.btn_reset_trim = FlatButton(self.timeline_card, variant='ghost', size=wx.Size(78, 28))
+        self.btn_export_clip = FlatButton(self.timeline_card, variant='secondary', size=wx.Size(106, 28))
+        self.btn_set_check.Bind(wx.EVT_BUTTON, self._on_set_check_frame)
+        self.btn_reset_trim.Bind(wx.EVT_BUTTON, self._on_reset_trim)
+        self.btn_export_clip.Bind(wx.EVT_BUTTON, self._on_export_trimmed_video)
+
+        self._tooltip_bindings.append((self.btn_set_check, 'tip_tl_set_check'))
+        self._tooltip_bindings.append((self.btn_export_clip, 'tip_tl_export'))
+
+        tl_top.Add(self.btn_play, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(4))
+        tl_top.Add(self.btn_prev, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(3))
+        tl_top.Add(self.btn_next, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(12))
+        tl_top.Add(self.lbl_cur_frame, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(14))
+        tl_top.Add(self.lbl_clip_range, 1, wx.ALIGN_CENTER_VERTICAL)
+        tl_top.Add(self.btn_set_check, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(6))
+        tl_top.Add(self.btn_reset_trim, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(6))
+        tl_top.Add(self.btn_export_clip, 0, wx.ALIGN_CENTER_VERTICAL)
+        self.timeline_card.body.Add(tl_top, 0, wx.EXPAND | wx.BOTTOM, d(4))
+
+        self.timeline = VideoTrimTimeline(
+            self.timeline_card,
+            on_scrub=self._on_timeline_scrub,
+            on_range_change=self._on_timeline_range_changed,
+        )
+        self.timeline_card.body.Add(self.timeline, 0, wx.EXPAND)
+
+        tl_bot = wx.BoxSizer(wx.HORIZONTAL)
+        self.lbl_tl_hint = wx.StaticText(self.timeline_card, label='')
+        self.lbl_tl_hint.SetFont(Theme.font(8))
+        self.lbl_tl_hint.SetForegroundColour(Theme.TEXT_MUTED)
+        self.lbl_tl_hint.SetBackgroundColour(Theme.SURFACE)
+        self.chk_sync_bg = wx.CheckBox(self.timeline_card, label='')
+        self.chk_sync_bg.SetFont(Theme.font(8))
+        self.chk_sync_bg.SetBackgroundColour(Theme.SURFACE)
+        self.chk_sync_bg.SetValue(True)
+        self._tooltip_bindings.append((self.chk_sync_bg, 'tip_tl_sync_bg'))
+
+        tl_bot.Add(self.lbl_tl_hint, 1, wx.ALIGN_CENTER_VERTICAL)
+        tl_bot.Add(self.chk_sync_bg, 0, wx.ALIGN_CENTER_VERTICAL)
+        self.timeline_card.body.Add(tl_bot, 0, wx.EXPAND | wx.TOP, d(2))
+
+        self._right_sizer.Add(self.timeline_card, 0, wx.EXPAND | wx.RIGHT | wx.BOTTOM, d(10))
+        self._right_col.SetSizer(self._right_sizer)
+        workspace.Add(self._right_col, 1, wx.EXPAND)
+
+        root.Add(workspace, 1, wx.EXPAND)
+
+        self.status_bar = self.CreateStatusBar(1)
+        self.status_bar.SetFont(Theme.font(8.5))
+        self.SetSizer(root)
+
+    # ------------------------------------------------------------------
+    # Live Bilingual Switching (Chinese <-> English)
+    # ------------------------------------------------------------------
+    def OnButton_ToggleLang(self, event):
+        self.lang = 'en' if self.lang == 'zh' else 'zh'
+        save_language(self.lang)
+        self.apply_language()
+
+    def apply_language(self):
+        self.SetTitle(self._t('app_title', version=version))
+        self._update_subtitle()
+
+        self.button_browse_video.SetLabel(self._t('btn_open_video'))
+        self.button_load_config.SetLabel(self._t('btn_load_cfg'))
+        self.button_store_parameters.SetLabel(self._t('btn_save_cfg'))
+        self.button_batch_process.SetLabel(self._t('btn_batch'))
+        self.button_lang.SetLabel(self._t('btn_lang'))
+        self.button_lang.SetToolTip(self._t('tip_lang'))
+
+        self.card_cal.set_title(self._t('sec_calibration'))
+        self.card_roi.set_title(self._t('sec_roi'))
+        self.card_spot.set_title(self._t('sec_spot'))
+        self.card_ana.set_title(self._t('sec_analysis'))
+        self.card_proj.set_title(self._t('sec_project'))
+
+        self.lbl_px_cm.SetLabel(self._t('lbl_px_cm'))
+        self.lbl_fps.SetLabel(self._t('lbl_fps'))
+        self.input_convert_to_cm_sec.SetLabel(self._t('chk_cm_sec'))
+        self.lbl_roi_hint.SetLabel(self._t('roi_hint'))
+        self.lbl_x.SetLabel(self._t('lbl_x'))
+        self.lbl_y.SetLabel(self._t('lbl_y'))
+        self.lbl_w.SetLabel(self._t('lbl_w'))
+        self.lbl_h.SetLabel(self._t('lbl_h'))
+        self.checkBox_fixed_ROI.SetLabel(self._t('chk_fixed_roi'))
+
+        self.lbl_diameter.SetLabel(self._t('lbl_diameter'))
+        self.lbl_maxsize.SetLabel(self._t('lbl_maxsize'))
+        self.lbl_minmass.SetLabel(self._t('lbl_minmass'))
+        self.lbl_threshold.SetLabel(self._t('lbl_threshold'))
+        self.lbl_ecc.SetLabel(self._t('lbl_ecc'))
+
+        self.lbl_vials.SetLabel(self._t('lbl_vials'))
+        self.lbl_window.SetLabel(self._t('lbl_window'))
+        self.lbl_bg_frames.SetLabel(self._t('lbl_bg_frames'))
+        self.lbl_check_frame.SetLabel(self._t('lbl_check_frame'))
+        self.input_checkBox_trim_outliers.SetLabel(self._t('chk_trim_outliers'))
+
+        self.lbl_naming.SetLabel(self._t('lbl_naming'))
+        self.lbl_vial_vars.SetLabel(self._t('lbl_vial_vars'))
+        self.lbl_project.SetLabel(self._t('lbl_project'))
+        self.button_browse_proj.SetLabel(self._t('btn_dir'))
+
+        self.checkBox_save_test_files.SetLabel(self._t('chk_save_on_test').replace('&', '&&'))
+        self.button_test_parameters.SetLabel(self._t('btn_run_test'))
+        self.button_reload_video.SetLabel(self._t('btn_back_roi'))
+        self.button_view_results.SetLabel(self._t('btn_view_results'))
+
+        self.speed_bar.btn_copy.SetLabel(self._t('btn_copy_speeds'))
+        self.speed_bar.btn_export_imgs.SetLabel(self._t('btn_export_hd_imgs'))
+        self.speed_bar.btn_export_vids.SetLabel(self._t('btn_export_track_vids'))
+
+        self.btn_play.SetLabel(('⏸ ' + self._t('tl_pause')) if self._playing else ('▶ ' + self._t('tl_play')))
+        self.btn_set_check.SetLabel(self._t('tl_set_check'))
+        self.btn_reset_trim.SetLabel(self._t('tl_reset'))
+        self.btn_export_clip.SetLabel(self._t('tl_export'))
+        self.lbl_tl_hint.SetLabelText(
+            self._t('tl_hint_results') if self._view_mode == 'results' else self._t('tl_hint')
+        )
+        self.chk_sync_bg.SetLabel(self._t('tl_sync_bg'))
+        self._update_timeline_readout()
+
+        for widget, tip_key in self._tooltip_bindings:
+            widget.SetToolTip(self._t(tip_key))
+
+        if self._view_mode == 'welcome':
+            self._show_welcome_canvas()
+        elif self._view_mode == 'roi' and self.detector is not None and self.axes:
+            self.axes[0].set_title(
+                self._t('roi_canvas_title', f=self.current_frame, total=self.detector.n_frames),
+                fontsize=9.5, color='#334155', pad=6,
+            )
+            self.canvas.draw_idle()
+        elif self._view_mode == 'results' and self.detector is not None and self._has_results:
+            self._refresh_speed_bar()
+            self._draw_diagnostic_results()
+
+        self.sidebar.FitInside()
+        self.Layout()
+        self.Refresh()
+
+    def _update_subtitle(self):
+        if self.detector is None or not self.video_file:
+            self.lbl_subtitle.SetLabelText(self._t('subtitle_no_video'))
+        else:
+            fps = self._get_fps_value()
+            self.lbl_subtitle.SetLabelText(self._t(
+                'subtitle_video',
+                name=os.path.basename(self.video_file),
+                w=self.detector.width,
+                h=self.detector.height,
+                n=self.detector.n_frames,
+                fps=int(round(fps)),
+            ))
+
+    def _get_fps_value(self):
+        try:
+            v = float(self.input_frame_rate.GetValue())
+            return v if v > 0 else 25.0
+        except Exception:
+            return 25.0
+
+    def _sync_view_buttons(self):
+        """Show/hide Back-to-ROI and Back-to-Results buttons cleanly based on cached state."""
+        show_results_btn = (self._has_results and self._view_mode == 'roi')
+        self.button_view_results.Show(show_results_btn)
+        self.button_reload_video.Show(self._view_mode != 'roi' or not show_results_btn)
+        self._action_card.Layout()
+
+        self.speed_bar.Show(self._view_mode == 'results' and self._has_results)
+        self.lbl_tl_hint.SetLabelText(
+            self._t('tl_hint_results') if self._view_mode == 'results' else self._t('tl_hint')
+        )
+        self._right_col.Layout()
+
+    # ------------------------------------------------------------------
+    # Timeline: Live Scrubbing in BOTH ROI Mode AND Results Mode!
+    # ------------------------------------------------------------------
+    def _update_timeline_readout(self):
+        fps = self._get_fps_value()
+        if self.detector is None:
+            self.lbl_cur_frame.SetLabel(self._t('tl_cur_frame', f=0, t=0.0))
+            self.lbl_clip_range.SetLabel(self._t('tl_clip_range', s=0, e=0, n=0, dur=0.0))
+            return
+        cur_t = self.current_frame / fps
+        span = max(0, self.crop_n - self.crop_0)
+        dur = span / fps
+        self.lbl_cur_frame.SetLabel(self._t('tl_cur_frame', f=self.current_frame, t=cur_t))
+        self.lbl_clip_range.SetLabel(self._t('tl_clip_range', s=self.crop_0, e=self.crop_n, n=span, dur=dur))
+        self.timeline_card.Layout()
+
+    def _show_frame_for_current_mode(self, frame_idx):
+        """Update either the ROI video preview OR the live Check-Frame subplot in Results view!"""
+        if self.detector is None:
+            return
+        idx = max(0, min(int(frame_idx), self.detector.n_frames - 1))
+        self.current_frame = idx
+
+        if self._view_mode == 'results' and self._has_results and self._results_artists:
+            # Clamp to the tested clip range so every scrubbed frame shows real tracked detections!
+            tested_start = int(self.detector.crop_0)
+            tested_end = tested_start + self.detector.clean_stack.shape[0] - 1
+            clamped = max(tested_start, min(idx, tested_end))
+            self.current_frame = clamped
+            self.detector.update_results_check_frame(self._results_artists, clamped, lang=self.lang)
+            self.canvas.draw_idle()
+            self._update_timeline_readout()
+            return
+
+        if not self._roi_mode or self._preview_im is None:
+            self._render_roi_view(reset_roi=False, frame_idx=idx)
+            return
+
+        rgb = self.detector.get_preview_frame_rgb(idx)
+        if rgb is not None:
+            self._preview_im.set_data(rgb)
+            self._roi_bg = None
+            self.axes[0].set_title(
+                self._t('roi_canvas_title', f=idx, total=self.detector.n_frames),
+                fontsize=9.5, color='#334155', pad=6,
+            )
+            self.canvas.draw_idle()
+        self._update_timeline_readout()
+
+    def _on_timeline_scrub(self, frame_idx):
+        if self._playing:
+            self._stop_playback()
+        self._show_frame_for_current_mode(frame_idx)
+
+    def _on_timeline_range_changed(self, start_f, end_f):
+        self.crop_0 = int(start_f)
+        self.crop_n = int(end_f)
+        if self.chk_sync_bg.GetValue():
+            self.input_blank_0.ChangeValue(str(self.crop_0))
+            self.input_blank_n.ChangeValue(str(self.crop_n))
+        try:
+            cf = int(float(self.input_check_frame.GetValue()))
+        except Exception:
+            cf = self.crop_0
+        if cf < self.crop_0 or cf >= self.crop_n:
+            cf = max(self.crop_0, min(self.crop_n - 1, cf))
+            self.input_check_frame.ChangeValue(str(cf))
+            self.timeline.set_check_frame(cf)
+        self._update_timeline_readout()
+
+    def _on_toggle_play(self, event):
+        if self.detector is None or self._busy:
+            return
+        if self._playing:
+            self._stop_playback()
+        else:
+            lo = int(self.detector.crop_0) if self._view_mode == 'results' else self.crop_0
+            hi = (lo + self.detector.clean_stack.shape[0]) if self._view_mode == 'results' else self.crop_n
+            if self.current_frame < lo or self.current_frame >= hi - 1:
+                self.current_frame = lo
+            self._playing = True
+            self.btn_play.SetLabel('⏸ ' + self._t('tl_pause'))
+            interval_ms = max(25, int(round(1000.0 / min(25.0, self._get_fps_value()))))
+            self._play_timer.Start(interval_ms)
+
+    def _stop_playback(self):
+        if self._playing:
+            self._playing = False
+            self._play_timer.Stop()
+            self.btn_play.SetLabel('▶ ' + self._t('tl_play'))
+
+    def _on_play_tick(self, event):
+        if not self._playing or self.detector is None:
+            self._stop_playback()
+            return
+        lo = int(self.detector.crop_0) if self._view_mode == 'results' else self.crop_0
+        hi = (lo + self.detector.clean_stack.shape[0]) if self._view_mode == 'results' else self.crop_n
+        nxt = self.current_frame + 1
+        if nxt >= hi:
+            nxt = lo
+        self.timeline.set_current_frame(nxt, notify=False)
+        self._show_frame_for_current_mode(nxt)
+
+    def _step_frame(self, delta):
+        if self.detector is None or self._busy:
+            return
+        self._stop_playback()
+        if self._view_mode == 'results' and self._has_results:
+            lo = int(self.detector.crop_0)
+            hi = lo + self.detector.clean_stack.shape[0] - 1
+            nxt = max(lo, min(hi, self.current_frame + delta))
+        else:
+            nxt = max(0, min(self.detector.n_frames - 1, self.current_frame + delta))
+        self.timeline.set_current_frame(nxt, notify=False)
+        self._show_frame_for_current_mode(nxt)
+
+    def _on_set_check_frame(self, event):
+        if self.detector is None:
+            return
+        self.input_check_frame.ChangeValue(str(self.current_frame))
+        self.timeline.set_check_frame(self.current_frame)
+        self.status_bar.SetStatusText(self._t('status_check_set', f=self.current_frame), 0)
+
+    def _on_reset_trim(self, event):
+        if self.detector is None:
+            return
+        self._stop_playback()
+        self.timeline.set_range(0, self.detector.n_frames, notify=True)
+        self.timeline.set_current_frame(0, notify=True)
+
+    def _on_fps_edited(self, event):
+        self.timeline.set_fps(self._get_fps_value())
+        self._update_timeline_readout()
+        self._update_subtitle()
+        event.Skip()
+
+    def _on_check_frame_edited(self, event):
+        if self.detector is not None:
+            try:
+                cf = int(float(self.input_check_frame.GetValue()))
+                self.timeline.set_check_frame(cf)
+            except Exception:
+                pass
+        event.Skip()
+
+    def _on_export_trimmed_video(self, event):
+        if self.detector is None or not self.video_file or self._busy:
+            return
+        self._stop_playback()
+        default_name = '%s_trim_%d_%d.mp4' % (self.name, self.crop_0, self.crop_n)
+        with wx.FileDialog(
+            self, self._t('dlg_export_mp4'), self.folder or "", default_name,
+            "MP4 Video (*.mp4)|*.mp4",
+            wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
+        ) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            out_path = dlg.GetPath()
+
+        src_path = self.video_file
+        s_f, e_f = self.crop_0, self.crop_n
+        fps = self._get_fps_value()
+        self._set_busy(True, self._t('status_exporting', cur=0, tot=max(1, e_f - s_f)))
+
+        def _prog(cur, tot):
+            wx.CallAfter(self.status_bar.SetStatusText, self._t('status_exporting', cur=cur, tot=tot), 0)
+
+        def _worker():
+            try:
+                n_written = export_trimmed_video(src_path, out_path, s_f, e_f, fps=fps, progress_cb=_prog)
+                wx.CallAfter(self._on_export_done, out_path, n_written, None)
+            except Exception as exc:
+                wx.CallAfter(self._on_export_done, out_path, 0, exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_export_done(self, out_path, n_written, error):
+        self._set_busy(False)
+        if error is not None:
+            wx.MessageBox(str(error), self._t('msg_export_err_title'), wx.OK | wx.ICON_ERROR, self)
+            return
+        self.status_bar.SetStatusText(self._t('status_exported', path=out_path, n=n_written), 0)
+        wx.MessageBox(
+            self._t('msg_export_done_body', n=n_written, path=out_path),
+            self._t('msg_export_done_title'),
+            wx.OK | wx.ICON_INFORMATION,
+            self,
+        )
+
+    # ------------------------------------------------------------------
+    # Speed Bar & Export Dialog Actions
+    # ------------------------------------------------------------------
+    def _refit_results_canvas(self):
+        """Re-apply tight_layout cleanly when SpeedSummaryBar changes height."""
+        if self._view_mode == 'results' and self.figure and len(self.axes) == 6:
+            try:
+                self.figure.tight_layout(pad=0.9, h_pad=0.8)
+                self.canvas.draw_idle()
+            except Exception:
+                pass
+
+    def _refresh_speed_bar(self):
+        if self.detector is None or not self._has_results:
+            return
+        summary = self.detector.get_vial_speeds_summary()
+        self.speed_bar.set_speeds(summary, self._t)
+
+    def _on_copy_speeds(self, event):
+        if self.detector is None or not self._has_results:
+            return
+        summary = self.detector.get_vial_speeds_summary()
+        unit = summary['unit_zh'] if self.lang == 'zh' else summary['unit_en']
+        lines = ['Vial_ID\tSpeed (%s)\tR_value\tFirst_Frame\tLast_Frame' % unit]
+        for it in summary['items']:
+            lines.append('%s\t%.4f\t%.4f\t%d\t%d' % (
+                it['vial_id'], it['slope'], it['r_value'], it['first_frame'], it['last_frame']
+            ))
+        if wx.TheClipboard.Open():
+            wx.TheClipboard.SetData(wx.TextDataObject('\n'.join(lines)))
+            wx.TheClipboard.Close()
+            self.status_bar.SetStatusText(self._t('status_speeds_copied'), 0)
+
+    def _on_open_export_images(self, event):
+        if self.detector is None or not self._has_results or self._busy:
+            return
+        self._stop_playback()
+        out_dir = self.input_path_project.GetValue().strip() or self.folder or ''
+        with ExportImagesDialog(self, self.detector, self.current_frame, default_dir=out_dir, lang=self.lang) as dlg:
+            dlg.ShowModal()
+
+    def _on_open_export_videos(self, event):
+        if self.detector is None or not self._has_results or self._busy:
+            return
+        self._stop_playback()
+        out_dir = self.input_path_project.GetValue().strip() or self.folder or ''
+        with ExportTrackingVideosDialog(self, self.detector, default_dir=out_dir, lang=self.lang) as dlg:
+            dlg.ShowModal()
+
+    # ------------------------------------------------------------------
+    # Welcome / ROI / Results Rendering
+    # ------------------------------------------------------------------
+    def _show_welcome_canvas(self):
+        self._view_mode = 'welcome'
+        self._roi_mode = False
+        self._roi_bg = None
+        self._preview_im = None
+        self._sync_view_buttons()
+        self.figure.clear()
+        ax = self.figure.add_subplot(111)
+        ax.set_facecolor('#FFFFFF')
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+        ax.axis('off')
+        # Title anchored va='bottom' & body anchored va='top' so they can NEVER overlap at any window size
+        ax.text(
+            0.5, 0.67,
+            self._t('welcome_title'),
+            ha='center', va='bottom', fontsize=15.5, fontweight='bold', color='#0F172A',
+            transform=ax.transAxes,
+        )
+        ax.text(
+            0.5, 0.59,
+            self._t('welcome_body'),
+            ha='center', va='top', fontsize=9.8, color='#475569', linespacing=1.7,
+            transform=ax.transAxes,
+        )
+        ax.text(
+            0.5, 0.08,
+            'FreeClimber v%s  ·  adapted by Zhenyu' % version,
+            ha='center', va='bottom', fontsize=8.5, color='#94A3B8',
+            transform=ax.transAxes,
+        )
+        self.figure.subplots_adjust(left=0.04, right=0.96, top=0.96, bottom=0.04)
+        self.canvas.draw()
+
+    def _set_busy(self, busy, status_text=None):
+        self._busy = busy
+        has_video = self.detector is not None
+        self.button_browse_video.Enable(not busy)
+        self.button_load_config.Enable(not busy)
+        self.button_batch_process.Enable(not busy)
+        self.button_reload_video.Enable((not busy) and has_video)
+        self.button_view_results.Enable((not busy) and self._has_results)
+        self.button_test_parameters.Enable((not busy) and has_video)
+        self.button_store_parameters.Enable((not busy) and has_video)
+        self.speed_bar.set_busy(busy)
+
+        for ctrl in (self.btn_play, self.btn_prev, self.btn_next,
+                     self.btn_set_check, self.btn_reset_trim, self.btn_export_clip):
+            ctrl.Enable((not busy) and has_video)
+
+        if status_text is not None:
+            self.status_bar.SetStatusText(status_text, 0)
+        if busy:
+            if not wx.IsBusy():
+                wx.BeginBusyCursor()
+        else:
+            if wx.IsBusy():
+                wx.EndBusyCursor()
+
+    def update_variables(self):
+        variables = []
+        for name, ctrl in self.numeric_controls:
+            val = ctrl.GetValue().strip()
+            if name == 'threshold' and val.lower() in ('auto', '"auto"', "'auto'"):
+                val = '"auto"'
+            variables.append('%s=%s' % (name, val))
+
+        variables.append('crop_0=%d' % int(self.crop_0))
+        variables.append('crop_n=%d' % int(self.crop_n))
+
+        for name, ctrl in self.string_controls:
+            val = ctrl.GetValue().strip()
+            if name == 'path_project':
+                val = val.replace('\\', '/')
+            variables.append('%s=%r' % (name, val))
+
+        variables.append('file_suffix=%r' % self.file_suffix)
+
+        for name, ctrl in self.bool_controls:
+            variables.append('%s=%s' % (name, str(bool(ctrl.GetValue()))))
+        return variables
+
+    def open_video_path(self, path):
+        if self._busy:
+            return
+        self._stop_playback()
+        self.video_file = path
+        self.load_video(force_decode=True)
+
+    def _render_roi_view(self, reset_roi=False, frame_idx=None):
+        """Display video frame with blitted ROI rectangle (preserves cached results so user can return anytime!)."""
+        if self.detector is None:
+            return
+        self._view_mode = 'roi'
+        self._roi_mode = True
+        self._roi_bg = None
+        self._results_artists = None
+        self._sync_view_buttons()
+
+        if frame_idx is not None:
+            self.current_frame = max(0, min(int(frame_idx), self.detector.n_frames - 1))
+
+        self.figure.clear()
+        self.axes = [self.figure.add_subplot(111)]
+
+        img = self.detector.get_preview_frame_rgb(self.current_frame)
+        self._preview_im = self.axes[0].imshow(img)
+        self.axes[0].set_title(
+            self._t('roi_canvas_title', f=self.current_frame, total=self.detector.n_frames),
+            fontsize=9.5, color='#334155', pad=6,
+        )
+        for sp_item in self.axes[0].spines.values():
+            sp_item.set_color('#CBD5E1')
+        self.axes[0].tick_params(colors='#64748B', labelsize=8)
+
+        if reset_roi:
+            self.x0, self.y0 = 0, 0
+            self.x1, self.y1 = self.detector.width, self.detector.height
+        else:
+            try:
+                self.x0 = max(0, int(float(self.input_x.GetValue())))
+                self.y0 = max(0, int(float(self.input_y.GetValue())))
+                w = max(1, int(float(self.input_w.GetValue())))
+                h = max(1, int(float(self.input_h.GetValue())))
+                self.x1 = min(self.detector.width, self.x0 + w)
+                self.y1 = min(self.detector.height, self.y0 + h)
+            except Exception:
+                self.x0, self.y0 = 0, 0
+                self.x1, self.y1 = self.detector.width, self.detector.height
+
+        self.rect = Rectangle(
+            (self.x0, self.y0),
+            max(1, self.x1 - self.x0),
+            max(1, self.y1 - self.y0),
+            fill=False, ec='#EF4444', lw=2.0,
+        )
+        self.axes[0].add_patch(self.rect)
+        self.figure.tight_layout()
+        self.canvas.draw()
+        self.update_ROIdisp()
+        self._update_timeline_readout()
+        self.checkBox_fixed_ROI.Enable(True)
+
+    def _on_canvas_draw(self, event):
+        if self._roi_mode and self.rect is not None and self.axes:
+            if self.rect.get_animated():
+                self._roi_bg = self.canvas.copy_from_bbox(self.axes[0].bbox)
+                self.axes[0].draw_artist(self.rect)
+                self.canvas.blit(self.axes[0].bbox)
+
+    def load_video(self, force_decode=False):
+        if not self.check_specified_video():
+            return
+        self._stop_playback()
+
+        if (not force_decode) and self.detector is not None and self.loaded_video_file == self.video_file:
+            self._render_roi_view(reset_roi=False)
+            self.status_bar.SetStatusText(self._t('status_roi_back'), 0)
+            return
+
+        # New video clears previous video's cached results
+        self._has_results = False
+        self._results_artists = None
+        self.update_names()
+        vars_snapshot = self.update_variables()
+        target_video = self.video_file
+        self._set_busy(True, self._t('status_loading', name=os.path.basename(target_video)))
+
+        def _worker():
+            t0 = time.perf_counter()
+            try:
+                det = detector(target_video, gui=True, variables=vars_snapshot, debug=self.args.debug)
+                dt = time.perf_counter() - t0
+                wx.CallAfter(self._on_video_loaded, det, target_video, dt, None)
+            except Exception as exc:
+                wx.CallAfter(self._on_video_loaded, None, target_video, 0.0, exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_video_loaded(self, det, target_video, elapsed, error):
+        if error is not None or det is None:
+            self._set_busy(False, self._t('msg_load_err_title'))
+            wx.MessageBox(
+                self._t('msg_load_err_body', path=target_video, err=error),
+                self._t('msg_load_err_title'),
+                wx.OK | wx.ICON_ERROR,
+                self,
+            )
+            return
+
+        self.detector = det
+        self.loaded_video_file = target_video
+
+        if getattr(det, 'frame_rate_detected', None):
+            self.input_frame_rate.ChangeValue(str(int(det.frame_rate_detected)))
+        fps = self._get_fps_value()
+
+        self.crop_0 = 0
+        self.crop_n = det.n_frames
+        self.current_frame = 0
+        self.timeline.set_video_info(det.n_frames, fps=fps)
+
+        self.input_blank_0.ChangeValue('0')
+        self.input_blank_n.ChangeValue(str(det.n_frames))
+        self.input_ecc_low.ChangeValue('0')
+        self.input_ecc_high.ChangeValue('1')
+        self.input_path_project.ChangeValue(self.folder)
+        self.input_naming_convention.ChangeValue(self.name)
+        self.input_vial_id_vars.ChangeValue(str(len(self.name.split('_'))))
+
+        default_check = min(int(fps * 2), max(0, det.n_frames - 1))
+        self.input_check_frame.ChangeValue(str(default_check))
+        self.timeline.set_check_frame(default_check)
+
+        if det.n_frames < fps * 2:
+            self.input_window.ChangeValue(str(max(2, int(det.n_frames * 0.35))))
+        else:
+            self.input_window.ChangeValue(str(int(fps * 2)))
+
+        self._update_subtitle()
+        self._render_roi_view(reset_roi=True, frame_idx=0)
+        self._set_busy(False, self._t(
+            'status_loaded',
+            name=os.path.basename(target_video),
+            n=det.n_frames, w=det.width, h=det.height, dt=elapsed,
+        ))
+
+    def update_names(self):
+        self.folder, basename = os.path.split(self.video_file)
+        self.name, ext = os.path.splitext(basename)
+        self.file_suffix = ext.lstrip('.')
+        self.name_noext = os.path.join(self.folder, self.name)
+        if not self.input_path_project.GetValue().strip():
+            self.input_path_project.ChangeValue(self.folder)
+
+    def check_specified_video(self):
+        if self.video_file and os.path.isfile(self.video_file):
+            self.update_names()
+            return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Blitted Interactive ROI Selection
+    # ------------------------------------------------------------------
+    def ChangeCursor(self, event):
+        if self._roi_mode:
+            self.canvas.SetCursor(wx.Cursor(wx.CURSOR_CROSS))
+        else:
+            self.canvas.SetCursor(wx.NullCursor)
+
+    def _blit_rect(self):
+        if self._roi_bg is None or self.rect is None:
+            self.canvas.draw()
+            return
+        self.canvas.restore_region(self._roi_bg)
+        self.axes[0].draw_artist(self.rect)
+        self.canvas.blit(self.axes[0].bbox)
+
+    def _on_roi_text_commit(self, event):
+        self._sync_rect_from_inputs()
+        event.Skip()
+
+    def _on_roi_text_focus_lost(self, event):
+        self._sync_rect_from_inputs()
+        event.Skip()
+
+    def _sync_rect_from_inputs(self):
+        if not self._roi_mode or self.rect is None or self.detector is None:
+            return
+        try:
+            x0 = max(0, min(self.detector.width - 1, int(float(self.input_x.GetValue()))))
+            y0 = max(0, min(self.detector.height - 1, int(float(self.input_y.GetValue()))))
+            w = max(1, min(self.detector.width - x0, int(float(self.input_w.GetValue()))))
+            h = max(1, min(self.detector.height - y0, int(float(self.input_h.GetValue()))))
+            self.x0, self.y0, self.x1, self.y1 = x0, y0, x0 + w, y0 + h
+            self.rect.set_xy((self.x0, self.y0))
+            self.rect.set_width(w)
+            self.rect.set_height(h)
+            self.canvas.draw_idle()
+        except Exception:
+            pass
+
+    def draw_rectangle(self, event):
+        if (not self._roi_mode) or self._busy or event.inaxes is None:
+            return
+        if event.xdata is None or event.ydata is None:
+            return
+        self._stop_playback()
+        self.status_bar.SetStatusText(self._t('status_roi_drag'), 0)
+        self.pressed = True
+        if self.checkBox_fixed_ROI.IsEnabled():
+            try:
+                self.x0 = int(round(event.xdata))
+                self.y0 = int(round(event.ydata))
+                if self.checkBox_fixed_ROI.GetValue():
+                    w = int(float(self.input_w.GetValue()))
+                    h = int(float(self.input_h.GetValue()))
+                    self.x1 = self.x0 + w
+                    self.y1 = self.y0 + h
+                    self.rect.set_xy((self.x0, self.y0))
+                    self.rect.set_width(w)
+                    self.rect.set_height(h)
+                    self.canvas.draw()
+                    self.update_ROIdisp()
+                else:
+                    self.rect.set_animated(True)
+                    self.canvas.draw()
+                    self._roi_bg = self.canvas.copy_from_bbox(self.axes[0].bbox)
+                    self.x1, self.y1 = self.x0, self.y0
+                    self.rect.set_xy((self.x0, self.y0))
+                    self.rect.set_width(0)
+                    self.rect.set_height(0)
+                    self._blit_rect()
+            except Exception:
+                pass
+
+    def on_motion(self, event):
+        if not (self.pressed and self._roi_mode and self.checkBox_fixed_ROI.IsEnabled()
+                and not self.checkBox_fixed_ROI.GetValue()):
+            return
+        if event.xdata is None or event.ydata is None:
+            return
+        try:
+            x1 = int(round(event.xdata))
+            y1 = int(round(event.ydata))
+            if x1 != self.x1 or y1 != self.y1:
+                self.x1, self.y1 = x1, y1
+                rx0, rx1 = min(self.x0, self.x1), max(self.x0, self.x1)
+                ry0, ry1 = min(self.y0, self.y1), max(self.y0, self.y1)
+                self.rect.set_xy((rx0, ry0))
+                self.rect.set_width(rx1 - rx0)
+                self.rect.set_height(ry1 - ry0)
+                self._blit_rect()
+                self.update_ROIdisp()
+        except Exception:
+            pass
+
+    def on_release(self, event):
+        if not self.pressed:
+            return
+        self.pressed = False
+        if not self._roi_mode:
+            return
+
+        if self.checkBox_fixed_ROI.IsEnabled() and not self.checkBox_fixed_ROI.GetValue():
+            if event.xdata is not None and event.ydata is not None:
+                self.x1 = int(round(event.xdata))
+                self.y1 = int(round(event.ydata))
+            rx0 = max(0, min(self.x0, self.x1))
+            ry0 = max(0, min(self.y0, self.y1))
+            rx1 = min(self.detector.width, max(self.x0, self.x1))
+            ry1 = min(self.detector.height, max(self.y0, self.y1))
+            if rx1 > rx0 and ry1 > ry0:
+                self.x0, self.y0, self.x1, self.y1 = rx0, ry0, rx1, ry1
+                self.rect.set_xy((self.x0, self.y0))
+                self.rect.set_width(self.x1 - self.x0)
+                self.rect.set_height(self.y1 - self.y0)
+            self.rect.set_animated(False)
+            self._roi_bg = None
+            self.canvas.draw()
+            self.update_ROIdisp()
+
+        self.status_bar.SetStatusText(
+            self._t('status_roi_set', x=min(self.x0, self.x1), y=min(self.y0, self.y1),
+                    w=abs(self.x1 - self.x0), h=abs(self.y1 - self.y0)),
+            0,
+        )
+
+    def update_ROIdisp(self):
+        rx0, rx1 = min(self.x0, self.x1), max(self.x0, self.x1)
+        ry0, ry1 = min(self.y0, self.y1), max(self.y0, self.y1)
+        self.input_x.ChangeValue(str(rx0))
+        self.input_y.ChangeValue(str(ry0))
+        self.input_w.ChangeValue(str(rx1 - rx0))
+        self.input_h.ChangeValue(str(ry1 - ry0))
+
+    # ------------------------------------------------------------------
+    # Async Parameter Testing & Instant Cached Results Switching
+    # ------------------------------------------------------------------
+    def _translate_progress(self, raw_msg):
+        m = raw_msg.lower()
+        if 'loading' in m:
+            return self._t('prog_load')
+        if 'step 1' in m:
+            return self._t('prog_step1')
+        if 'step 2' in m:
+            return self._t('prog_step2')
+        if 'step 3' in m and 'saving' in m:
+            return self._t('prog_step3_save')
+        if 'step 3' in m:
+            return self._t('prog_step3')
+        if 'step 4' in m:
+            return self._t('prog_step4')
+        return raw_msg
+
+    def OnButton_testParButton(self, event):
+        if self._busy or self.detector is None:
+            return
+        self._stop_playback()
+
+        variables = self.update_variables() + ['debug=' + str(self.args.debug)]
+        save_outputs = self.checkBox_save_test_files.GetValue()
+        self.checkBox_fixed_ROI.Enable(False)
+        self._roi_mode = False
+        self._set_busy(True, self._t('status_testing'))
+
+        def _progress(msg):
+            wx.CallAfter(self.status_bar.SetStatusText, self._translate_progress(msg), 0)
+
+        def _worker():
+            t0 = time.perf_counter()
+            try:
+                self.detector.run_parameter_testing_compute(
+                    variables,
+                    save_outputs=save_outputs,
+                    progress_cb=_progress,
+                )
+                dt = time.perf_counter() - t0
+                wx.CallAfter(self._on_test_complete, dt, None)
+            except Exception as exc:
+                wx.CallAfter(self._on_test_complete, 0.0, exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _draw_diagnostic_results(self, use_frame=None):
+        self._view_mode = 'results'
+        self._roi_mode = False
+        self._preview_im = None
+        self._sync_view_buttons()
+
+        target_frame = use_frame if use_frame is not None else int(self.detector.check_frame)
+        self.current_frame = max(int(self.detector.crop_0),
+                                 min(target_frame, int(self.detector.crop_0) + self.detector.clean_stack.shape[0] - 1))
+        self.timeline.set_current_frame(self.current_frame, notify=False)
+        self._update_timeline_readout()
+
+        self.figure.clear()
+        self.axes = [
+            self.figure.add_subplot(231),
+            self.figure.add_subplot(232),
+            self.figure.add_subplot(233),
+            self.figure.add_subplot(234),
+            self.figure.add_subplot(235),
+            self.figure.add_subplot(236),
+        ]
+        self._results_artists = self.detector.render_parameter_testing_plots(
+            self.axes, lang=self.lang, check_frame_override=self.current_frame
+        )
+        self.figure.tight_layout(pad=0.9, h_pad=0.8)
+        self.canvas.draw()
+
+    def _on_test_complete(self, elapsed, error):
+        if error is not None:
+            self._set_busy(False, self._t('status_test_fail'))
+            wx.MessageBox(
+                self._t('msg_test_err_body', err=error),
+                self._t('msg_test_err_title'),
+                wx.OK | wx.ICON_WARNING,
+                self,
+            )
+            return
+
+        try:
+            self._has_results = True
+            self._refresh_speed_bar()
+            self._draw_diagnostic_results(use_frame=int(self.detector.check_frame))
+        finally:
+            self._set_busy(False)
+
+        self.status_bar.SetStatusText(self._t('status_test_done', dt=elapsed), 0)
+
+    def OnButton_ViewResults(self, event):
+        """Return immediately to cached detection results without re-running detection!"""
+        if self._busy or not self._has_results or self.detector is None:
+            return
+        self._stop_playback()
+        self._refresh_speed_bar()
+        self._draw_diagnostic_results(use_frame=self.current_frame)
+
+    # ------------------------------------------------------------------
+    # Config Save / Load / Browse / Batch
+    # ------------------------------------------------------------------
+    def OnButton_strParButton(self, event):
+        if self.detector is None:
+            return
+        saved = self.save_parameter()
+        if saved:
+            self.status_bar.SetStatusText(self._t('status_cfg_saved', path=saved), 0)
+            wx.MessageBox(
+                self._t('msg_saved_body', path=saved),
+                self._t('msg_saved_title'),
+                wx.OK | wx.ICON_INFORMATION,
+                self,
+            )
+
+    def set_config_file(self):
+        proj_dir = self.input_path_project.GetValue().strip()
+        if proj_dir and os.path.isdir(proj_dir):
+            self.path_parameters = os.path.join(proj_dir, self.name + '.cfg')
+        else:
+            self.path_parameters = self.name_noext + '.cfg'
+        return self.path_parameters
+
+    def save_parameter(self):
+        variables = self.update_variables()
+        self.path_parameters = self.set_config_file()
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(self.path_parameters, 'w', encoding='utf-8') as f:
+            print('## FreeClimber ##', file=f)
+            print('## Generated from file: ' + (self.video_file or ''), file=f)
+            print('##     @ ' + now_str, file=f)
+            print('##', file=f)
+            print('## Analysis parameters:', file=f)
+            for item in variables:
+                print(item, file=f)
+        self.last_saved_cfg = self.path_parameters
+        return self.path_parameters
+
+    def apply_config_file(self, cfg_path):
+        try:
+            with open(cfg_path, 'r', encoding='utf-8') as f:
+                lines = f.readlines()
+        except Exception as exc:
+            wx.MessageBox(str(exc), self._t('btn_load_cfg'), wx.OK | wx.ICON_ERROR, self)
+            return
+
+        vals = {}
+        for line in lines:
+            parsed = parse_config_line(line)
+            if parsed is not None:
+                vals[parsed[0]] = parsed[1]
+
+        for name, ctrl in self.numeric_controls:
+            if name in vals:
+                v = vals[name]
+                ctrl.ChangeValue('"auto"' if (name == 'threshold' and str(v).lower() == 'auto') else str(v))
+        for name, ctrl in self.string_controls:
+            if name in vals:
+                ctrl.ChangeValue(str(vals[name]))
+        for name, ctrl in self.bool_controls:
+            if name in vals:
+                ctrl.SetValue(bool(vals[name]))
+
+        self.timeline.set_fps(self._get_fps_value())
+        if 'crop_0' in vals or 'crop_n' in vals:
+            c0 = int(float(vals.get('crop_0', self.crop_0)))
+            cn = int(float(vals.get('crop_n', self.crop_n)))
+            self.crop_0, self.crop_n = c0, cn
+            if self.detector is not None:
+                self.timeline.set_range(c0, cn, notify=False)
+                self._update_timeline_readout()
+        elif self.detector is not None:
+            self._update_timeline_readout()
+
+        if 'check_frame' in vals and self.detector is not None:
+            self.timeline.set_check_frame(int(float(vals['check_frame'])))
+
+        self.last_saved_cfg = cfg_path
+        if self._roi_mode and self.detector is not None:
+            self._render_roi_view(reset_roi=False)
+        self._update_subtitle()
+        self.status_bar.SetStatusText(self._t('status_cfg_loaded', path=cfg_path), 0)
+
+    def OnButton_LoadConfig(self, event):
+        with wx.FileDialog(
+            self, self._t('dlg_open_cfg'), self.folder or "", "",
+            "Config files (*.cfg)|*.cfg|All files (*.*)|*.*",
+            wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+        ) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                self.apply_config_file(dlg.GetPath())
+
+    def OnButton_BatchProcess(self, event):
+        self._stop_playback()
+        default_cfg = self.last_saved_cfg
+        if not default_cfg and self.folder and self.name:
+            candidate = os.path.join(self.folder, self.name + '.cfg')
+            if os.path.isfile(candidate):
+                default_cfg = candidate
+        with BatchProcessDialog(self, default_cfg=default_cfg, lang=self.lang) as dlg:
+            dlg.ShowModal()
+
+    def _on_browse_project_dir(self, event):
+        with wx.DirDialog(
+            self, self._t('dlg_select_dir'),
+            defaultPath=self.input_path_project.GetValue().strip() or self.folder or "",
+            style=wx.DD_DEFAULT_STYLE,
+        ) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                self.input_path_project.ChangeValue(dlg.GetPath())
+
+    def OnButton_Browse(self, event):
+        if self._busy:
+            return
+        self._stop_playback()
+        with wx.FileDialog(
+            self, self._t('dlg_open_video'), self.folder or "", "",
+            "Video files (*.mp4;*.avi;*.mov;*.h264;*.mkv)|*.mp4;*.avi;*.mov;*.h264;*.mkv|All files (*.*)|*.*",
+            wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+        ) as openFileDialog:
+            if openFileDialog.ShowModal() == wx.ID_OK:
+                self.video_file = openFileDialog.GetPath()
+                self.load_video(force_decode=True)
+
+    def OnButton_LoadVideo(self, event):
+        if self._busy:
+            return
+        self.load_video(force_decode=False)
+
+    def _on_frame_close(self, event):
+        self._stop_playback()
+        event.Skip()
+
+
+def create(parent, file_path):
+    return main_gui(parent, file_path)
+
+
+def startup():
+    line_length = 72
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines = [
+        '#' * line_length,
+        '## FreeClimber v.%s ' % str(version),
+        '## Please cite: %s ' % doi,
+        '## Beginning program @ %s ' % str(now_str),
+        '#' * line_length,
+    ]
+    if sys.stdout is not None:
+        print('\n')
+        for line in lines:
+            print(line + '#' * max(0, line_length - len(line)))
+    return define_argument_parser()
+
+
+def define_argument_parser():
+    parser = argparse.ArgumentParser(
+        prog='FreeClimber',
+        description='Calculates the climbing velocity of flies in a negative geotaxis assay',
+        usage='%(prog)s [options]',
+        epilog='For documentation and a tutorial, see https://github.com/adamspierer/FreeClimber',
+        allow_abbrev=False,
+    )
+    parser.add_argument('--video_file', type=str, required=False, default=None, help="Path to video file")
+    parser.add_argument('positional_video', nargs='?', default=None, help="Optional video file path")
+    parser.add_argument('--debug', required=False, default=False, action='store_true', help="Debug logs")
+    parser.version = version
+    parser.add_argument('-v', '--version', action='version')
+
+    args_parsed, _ = parser.parse_known_args()
+    if not args_parsed.video_file and args_parsed.positional_video:
+        args_parsed.video_file = args_parsed.positional_video
+    return args_parsed
+
+
+def check_args(parsed_args):
+    try:
+        if parsed_args.video_file and os.path.isfile(parsed_args.video_file):
+            print('--> Video file: ', parsed_args.video_file)
+            return parsed_args.video_file
+    except Exception:
+        pass
+    parsed_args.video_file = None
+    return None
+
+
+if __name__ == '__main__':
+    multiprocessing.freeze_support()
+    args = startup()
+    file_name = check_args(args)
+    app = App(0)
+    app.MainLoop()

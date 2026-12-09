@@ -1,0 +1,116 @@
+# FreeClimber (Modernized Desktop Edition)
+
+> **Adapted by Zhenyu** from the original [adamspierer/FreeClimber](https://github.com/adamspierer/FreeClimber) (Spierer et al., *Journal of Experimental Biology*, 2020).
+>
+> Automated, high-speed climbing velocity analyzer for *Drosophila* negative geotaxis (RING) assays — now packaged as a **zero-setup Windows `.exe`** with a crisp 1080p HiDPI minimalist interface, visual drag-to-trim timeline, bilingual **English / 中文** live switching, per-vial velocity dashboard, tracking video exports, and 5×–10× faster processing.
+
+[English](#overview) | [中文详细使用教程](中文使用教程.md) | [Original Tutorial](TUTORIAL.md)
+
+---
+
+## Preview
+
+### 1080p HiDPI Results Workspace (Per-Vial Velocities · Live Frame Scrubbing · 6-Panel Diagnostics)
+![Results View](docs/images/preview_results_10vials.png)
+
+### Visual Drag-to-Trim Timeline & Interactive ROI Selection
+![ROI & Trimmer](docs/images/preview_roi_trimmer.png)
+
+### Exported Tracking Videos (Original + Overlay / Background-Free Coordinates View)
+| Original Video + Tracking Overlay (`*.tracking_overlay.mp4`) | Dots-Only Coordinates View (`*.dots_only.mp4`) |
+| :---: | :---: |
+| ![Tracking Overlay](docs/images/export_tracking_overlay.png) | ![Dots Only](docs/images/export_dots_only.png) |
+
+---
+
+## What's New in This Adapted Edition (`v0.6.1`)
+
+- **Zero-Setup Windows Executable**: Download from **Releases**, unzip, and double-click `FreeClimber.exe` — no Conda, Python, or external FFmpeg installation required, with an instant minimalist loading splash screen.
+- **5×–10× Performance Optimization**:
+  - OpenCV direct grayscale video decoding (~6.7× faster, ~67% less RAM).
+  - Exact `uint8` `np.partition` median background subtraction + removed duplicate grayscale pass (~18× faster `step_1`).
+  - Vectorized pure-NumPy 2D TrackPy center-of-mass refinement + `ThreadPoolExecutor` (~5.3× faster detection, zero `numba` bloat, numerical diff $\le 1.1 \times 10^{-16}$).
+  - Pre-grouped local linear regression with result caching (~100× faster regression).
+  - Background worker threads + Matplotlib blitted ROI dragging (60 FPS smooth, never freezes).
+- **Crisp 1920×1080 Native HiDPI UI**: Per-Monitor DPI Awareness v2 manifest (razor-sharp on 125%/150%/200% Windows scaling) with a minimalist card layout.
+- **Built-in Visual Video Trimmer**: Drag left/right blue handles directly on the timeline to trim start & end frames with live preview, playback, one-click **Set Check Frame**, and optional **Export Clip MP4**.
+- **Interactive Results Inspection & Seamless View Switching**:
+  - Continue scrubbing or playing the timeline directly inside Results mode to inspect detections frame-by-frame (~1.5 ms/frame).
+  - Freely toggle between **ROI / Trimmer** and cached **Results** without recomputing.
+  - Per-vial **Climbing Velocity Dashboard** supporting 10+ vials cleanly in view + one-click **Copy Speeds** (Excel-ready TSV).
+- **Rich Visual Exports**:
+  - **Export Track Videos**: Generate *Tracking Overlay MP4* and/or *Background-Free Dots-Only Coordinates MP4*.
+  - **Export HD Images**: Selectively export any combination of 7 result plots at **300 DPI** or **600 DPI** (plus CSV tables).
+  - **Built-in Batch Process Dialog**: Batch-analyze an entire project folder into `results.csv` directly inside the GUI.
+- **Bilingual UI (English / 中文)**: Defaults to English on first launch; click `中文` / `EN` in the top-right corner for instant live translation of all controls, tooltips, dialogs, and plots.
+
+---
+
+## Performance Benchmark
+
+Tested on `example/w1118_m_2_1.mp4` (145 frames, 1280×960) with `example/example.cfg`:
+
+| Stage | Original (`v0.4.0`) | Adapted (`v0.6.1`) | Speedup |
+| --- | ---: | ---: | ---: |
+| Video decoding (`video_to_array`) | 2.92 s | **0.44 s** | **6.7×** |
+| Crop + grayscale + median background (`step_1`) | 5.59 s | **0.31 s** | **18.3×** |
+| Particle detection (`step_2` / TrackPy) | 11.35 s | **2.16 s** | **5.3×** |
+| Full pipeline (all PNGs & CSVs) | 24.79 s | **4.99 s** | **5.0×** |
+| Interactive GUI `Test Parameters` | ~24.5 s (UI freeze) | **~2.9 s (async)** | **~8.4×** |
+| Return to ROI (`Back to ROI`) | ~3.0 s (re-decode) | **0.12 s (cached)** | **~25×** |
+
+---
+
+## Quick Start
+
+### Option 1: Standalone Windows App (Recommended)
+1. Go to the [**Releases**](https://github.com/atlancooper/FreeclimberAdapted/releases) page and download `FreeClimber-v0.6.1-Windows-x64.zip`.
+2. Extract the archive anywhere on your PC.
+3. Double-click **`FreeClimber.exe`** (a full Chinese guide `中文使用教程.md` is included inside the folder).
+
+### Option 2: Run from Source (Python 3.10–3.12)
+```bash
+git clone https://github.com/atlancooper/FreeclimberAdapted.git
+cd FreeclimberAdapted
+pip install -r requirements.txt
+
+# Launch GUI
+python scripts/FreeClimber_gui.py
+
+# Or run CLI batch processing directly
+python scripts/FreeClimber_main.py --config_file ./example/example.cfg
+```
+
+### Option 3: Build the Windows `.exe` Yourself
+```bash
+pip install -r requirements.txt pyinstaller
+pyinstaller --noconfirm --clean FreeClimber.spec
+# Output: dist/FreeClimber/FreeClimber.exe
+```
+
+---
+
+## Overview
+
+`FreeClimber` is a Python-based, background-subtracting particle detector that performs local linear regression to quantify the vertical climbing velocity of points moving in a common direction:
+
+1. **Background subtraction**: Computes a median static background image and removes it from every frame.
+2. **Particle detection**: Identifies `(x, y, t)` coordinates and spot metrics (`mass`, `signal`, `ecc`) using TrackPy.
+3. **Local linear regression**: Slides an *n*-frame window over each vial's mean vertical position curve to find the most linear segment (highest $R$).
+4. **Vertical velocity**: Reports the slope of that most linear segment (in `cm/s` or `pixels/frame`).
+
+For detailed step-by-step instructions, see:
+- **Chinese detailed guide**: [中文使用教程.md](中文使用教程.md)
+- **Original English tutorial**: [TUTORIAL.md](TUTORIAL.md)
+
+---
+
+## Citation & Credits
+
+If you use FreeClimber in academic publications, please cite the original paper:
+
+> A.N. Spierer, D. Yoon, C.T. Zhu, and D.M. Rand (2020). **FreeClimber: Automated quantification of climbing performance in *Drosophila*.** *Journal of Experimental Biology*, 223(23), jeb229377. DOI: [10.1242/jeb.229377](https://doi.org/10.1242/jeb.229377)
+
+- **Original Authors**: [Adam Spierer](https://github.com/adamspierer) and [Lei Zhuo](https://github.com/ctzhu/)
+- **Desktop Modernization, Optimization & Adaptation**: Zhenyu
+- **License**: [MIT License](LICENSE.txt)
