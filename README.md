@@ -10,11 +10,13 @@
 
 ## Preview
 
-### 1080p HiDPI Results Workspace (Per-Vial Velocities · Live Frame Scrubbing · 6-Panel Diagnostics)
-![Results View](docs/images/preview_results_10vials.png)
+### Auto-Detect Vials, Automatic `cm/s` Calibration & 8-Handle Interactive ROI
+One-click **`✨ Auto-Detect Vials`** (or **`⚡ Auto-Detect & Run`**) automatically counts all active vials, draws individual per-vial boxes (`V1, V2, ...`, skipping empty rack slots and ignoring hands), calibrates **`Pixels / cm`** from vial width (default `2.5 cm`, supporting both single and stacked double vials) to convert climbing velocity directly into **`cm/s`**, and jumps straight to the settled experiment start frame. Every corner/edge of the red ROI can also be smoothly resized with its 8 drag handles.
+![Auto-Detect Vials & ROI Trimmer](docs/images/preview_roi_trimmer.png)
 
-### Visual Drag-to-Trim Timeline & Interactive ROI Selection
-![ROI & Trimmer](docs/images/preview_roi_trimmer.png)
+### 1080p HiDPI Results Workspace (`Mean ± SD` & Per-Vial `cm/s` Velocities · Live Scrubbing · 6-Panel Diagnostics)
+Displays arithmetic **`Mean ± SD`** alongside original **`Pooled`** velocity, individual `cm/s` cards for 10+ vials, live frame-by-frame timeline scrubbing, and one-click HD image / tracking video exports.
+![Results View](docs/images/preview_results_10vials.png)
 
 ### Exported Tracking Videos (Original + Overlay / Background-Free Coordinates View)
 | Original Video + Tracking Overlay (`*.tracking_overlay.mp4`) | Dots-Only Coordinates View (`*.dots_only.mp4`) |
