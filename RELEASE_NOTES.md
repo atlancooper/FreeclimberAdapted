@@ -1,11 +1,17 @@
-## FreeClimber v0.6.1 (Windows x64 Standalone Desktop Edition)
+## FreeClimber v0.6.1 (Windows / macOS / Linux Standalone Desktop Edition)
 
 *Adapted by Zhenyu from [adamspierer/FreeClimber](https://github.com/adamspierer/FreeClimber).*
 
 ### Download & Run (Zero Setup)
-1. Download **`FreeClimber-v0.6.1-Windows-x64.zip`** from the Assets below.
-2. Unzip the folder anywhere on Windows 10 / 11 (64-bit).
-3. Double-click **`FreeClimber.exe`** — no Python, Conda, or FFmpeg setup required!
+1. Download the archive for your OS from the **Assets** below:
+   - **Windows (x64)**: `FreeClimber-Windows-x64.zip` → unzip & double-click **`FreeClimber.exe`**
+   - **macOS (Apple Silicon)**: `FreeClimber-macOS-arm64.zip` → unzip & open **`FreeClimber.app`**
+   - **Linux (x64)**: `FreeClimber-Linux-x64.tar.gz` → extract & run **`./FreeClimber/FreeClimber`**
+2. No Python, Conda, or FFmpeg setup required!
+
+> **First-launch note (unsigned open-source app):**
+> - **Windows**: If SmartScreen shows *"Windows protected your PC"* (「Windows 已保护你的电脑」), click **More info** (更多信息) → **Run anyway** (仍要运行). Alternatively, right-click the `.zip` → **Properties** → check **Unblock** before extracting.
+> - **macOS**: If Gatekeeper blocks first launch, right-click `FreeClimber.app` → **Open**, or run `xattr -cr FreeClimber.app` once in Terminal.
 
 ---
 
