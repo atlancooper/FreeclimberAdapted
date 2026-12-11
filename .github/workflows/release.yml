@@ -25,7 +25,7 @@ jobs:
           - runner: windows-latest
             os_label: Windows-x64
             archive_name: FreeClimber-Windows-x64.zip
-          - runner: macos-14
+          - runner: macos-latest
             os_label: macOS-arm64
             archive_name: FreeClimber-macOS-arm64.zip
           - runner: ubuntu-22.04
@@ -57,7 +57,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python -m pip install --upgrade pip
-          pip install -f https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ubuntu-22.04 wxPython
+          pip install --only-binary=:all: -f https://extras.wxpython.org/wxPython4/extras/linux/gtk3/ubuntu-22.04 wxPython==4.2.2
           pip install numpy pandas scipy matplotlib opencv-python-headless trackpy ffmpeg-python pyinstaller
 
       - name: Build standalone app with PyInstaller
