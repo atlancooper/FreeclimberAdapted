@@ -69,20 +69,30 @@ STRINGS = {
 
         # Calibration labels & tips
         'lbl_px_cm': '像素 / 厘米',
-        'tip_px_cm': '每 1 厘米对应的像素数。可在画面中量取已知宽度的果蝇管（如 2.45 cm）像素宽度再除以厘米数。',
+        'tip_px_cm': '每 1 厘米对应的像素数。可手动测量，也可点击下方「✨ 自动识别果蝇管」按试管尺寸自动换算。',
+        'lbl_vial_size': '果蝇管宽度 (cm)',
+        'tip_vial_size': '单支果蝇管的实际外径宽度（默认 2.5 cm）。自动识别仅按管宽换算像素/厘米，兼容单管与双管拼接实验。',
         'lbl_fps': '帧率 (fps)',
         'tip_fps': '视频每秒帧数，导入视频时会自动尝试读取。',
         'chk_cm_sec': '速度换算为 cm/s',
         'tip_cm_sec': '勾选后最终速度单位为 厘米/秒；不勾选为 像素/帧。',
 
         # ROI labels & tips
-        'roi_hint': '在右侧视频画面中直接按住左键拖拽框选',
+        'roi_hint': '拖拽框选区域，拖红框四角/边可微调，拖框内可平移',
+        'btn_auto_vials': '✨ 自动识别果蝇管与标定',
+        'tip_auto_vials': '自动统计含果蝇的管数、逐管精准框选（绿框），并按果蝇管宽度 (默认 2.5 cm) 自动换算像素/厘米。',
+        'btn_auto_run': '⚡ 一键全自动出速度',
+        'tip_auto_run': '自动识别果蝇管 + 按管宽自动标定比例尺 + 自动粒子追踪，一键直出每组果蝇 cm/s 速度！',
+        'status_auto_detecting': '正在自动识别果蝇管并按管宽 {w} cm 换算比例尺...',
+        'status_auto_detected': '自动识别到 {n} 支果蝇管（管宽 {w_px:.1f} px → {px_cm:.1f} 像素/cm），已跳转到实验起点第 {f} 帧',
+        'msg_auto_fail_title': '自动识别未找到有效管子',
+        'msg_auto_fail_body': '无法从当前视频片段自动识别果蝇管：\n\n{err}\n\n建议先用下方时间轴剪切出果蝇明显爬升的片段，或在画面中手动拖动红框。',
         'lbl_x': 'X 起点',
         'lbl_y': 'Y 起点',
         'lbl_w': '宽度 W',
         'lbl_h': '高度 H',
-        'chk_fixed_roi': '锁定框选尺寸（点击移动位置）',
-        'tip_fixed_roi': '勾选后保持当前宽高不变，在画面任意处单击即可平移 ROI 框。',
+        'chk_fixed_roi': '锁定框选尺寸（拖动平移）',
+        'tip_fixed_roi': '勾选后锁定当前宽高不变，按住拖动即可平滑移动红框位置（单击不会误跳转）。',
 
         # Spot parameters
         'lbl_diameter': '果蝇直径 (奇数)',
@@ -134,9 +144,13 @@ STRINGS = {
 
         # Results speed strip & export toolbar
         'res_speeds_title': '每组果蝇攀爬速度（共 {n} 管）',
-        'res_overall_badge': '整体均值: {v:.3f} {u} (R={r:.3f})',
+        'res_mean_badge': '各管平均: {m:.3f} ± {sd:.3f} {u}',
+        'res_mean_single_badge': '平均速度: {m:.3f} {u}',
+        'tip_mean_badge': '全部单管攀爬速度的算术平均值 ± 标准差 (Mean ± SD)，推荐用于统计比较。',
+        'res_overall_badge': '合池拟合: {v:.3f} {u} (R={r:.3f})',
+        'tip_overall_badge': '原版 FreeClimber 的 "all" 指标：将所有管果蝇合并后用同一时间窗拟合斜率。因各管达到最快爬速的时刻略有先后，合池斜率通常会低于各管平均值。',
         'res_vial_lbl': '管 {v}',
-        'res_all_lbl': '整体均值',
+        'res_all_lbl': '合池拟合',
         'res_r_range': 'R={r:.3f} · {f0}–{f1}',
         'btn_copy_speeds': '复制速度',
         'status_speeds_copied': '已复制每组爬行速度表到剪贴板，可直接粘贴到 Excel！',
@@ -292,20 +306,30 @@ STRINGS = {
 
         # Calibration labels & tips
         'lbl_px_cm': 'Pixels / cm',
-        'tip_px_cm': 'Pixels per centimeter. Measure a known reference width (e.g. 2.45 cm vial) in pixels and divide by cm.',
+        'tip_px_cm': 'Pixels per centimeter. Measure manually or click "Auto-Detect Vials" to calibrate automatically.',
+        'lbl_vial_size': 'Vial width (cm)',
+        'tip_vial_size': 'Outer width/diameter of a single vial (default 2.5 cm). Calibration uses width only, supporting both single and stacked double vials.',
         'lbl_fps': 'Frame rate (fps)',
         'tip_fps': 'Video frame rate (frames per second), auto-detected when loading video.',
         'chk_cm_sec': 'Convert velocity to cm/s',
         'tip_cm_sec': 'Output slopes in cm/sec when checked, or pixels/frame when unchecked.',
 
         # ROI labels & tips
-        'roi_hint': 'Click and drag directly on the preview image to draw ROI',
+        'roi_hint': 'Drag to draw ROI; drag corners/edges to resize, or inside to move',
+        'btn_auto_vials': '✨ Auto-Detect Vials',
+        'tip_auto_vials': 'Automatically count active vials, draw per-vial green boxes, and calibrate px/cm from vial width (default 2.5 cm).',
+        'btn_auto_run': '⚡ Auto-Detect & Run',
+        'tip_auto_run': 'One-click: auto-detect vials, calibrate px/cm from vial width, run tracking, and show speeds directly!',
+        'status_auto_detecting': 'Auto-detecting vials & calibrating (width {w} cm)...',
+        'status_auto_detected': 'Detected {n} vials ({w_px:.1f} px → {px_cm:.1f} px/cm), jumped to experiment start (Frame #{f})',
+        'msg_auto_fail_title': 'Auto-Detection Failed',
+        'msg_auto_fail_body': 'Could not auto-detect vials from the current clip:\n\n{err}\n\nTip: Trim the timeline to the active climbing segment or draw the ROI manually.',
         'lbl_x': 'X pos',
         'lbl_y': 'Y pos',
         'lbl_w': 'Width',
         'lbl_h': 'Height',
-        'chk_fixed_roi': 'Fixed ROI Size (click to reposition)',
-        'tip_fixed_roi': 'Keep current width and height fixed; click anywhere on the preview to move the ROI box.',
+        'chk_fixed_roi': 'Lock ROI size (drag to move)',
+        'tip_fixed_roi': 'Keep current width and height fixed; drag smoothly to reposition the ROI without accidental jumps.',
 
         # Spot parameters
         'lbl_diameter': 'Diameter (odd)',
@@ -357,9 +381,13 @@ STRINGS = {
 
         # Results speed strip & export toolbar
         'res_speeds_title': 'Climbing Velocity ({n} vials)',
-        'res_overall_badge': 'Overall: {v:.3f} {u} (R={r:.3f})',
+        'res_mean_badge': 'Mean: {m:.3f} ± {sd:.3f} {u}',
+        'res_mean_single_badge': 'Mean: {m:.3f} {u}',
+        'tip_mean_badge': 'Arithmetic Mean ± SD across all individual vial velocities (recommended for group statistics).',
+        'res_overall_badge': 'Pooled: {v:.3f} {u} (R={r:.3f})',
+        'tip_overall_badge': 'Original FreeClimber "all" metric: pools spots from all vials into one shared window regression. Because vials peak at slightly different times, Pooled is usually lower than Mean.',
         'res_vial_lbl': 'Vial {v}',
-        'res_all_lbl': 'Overall',
+        'res_all_lbl': 'Pooled',
         'res_r_range': 'R={r:.3f} · {f0}–{f1}',
         'btn_copy_speeds': 'Copy Speeds',
         'status_speeds_copied': 'Per-vial climbing speeds copied to clipboard (ready to paste into Excel).',

@@ -5,7 +5,7 @@
 ## Created by: Adam N. Spierer (modernized & localized v0.6.0)
 ## Purpose   : Crisp HiDPI 1080p minimalist bilingual GUI wrapper for FreeClimber
 
-version = '0.6.1'
+version = '0.7.0'
 doi = 'https://doi.org/10.1242/jeb.229377'
 
 import os
@@ -66,6 +66,7 @@ matplotlib = None
 FigureCanvas = None
 Figure = None
 Rectangle = None
+Line2D = None
 detector = None
 parse_config_line = None
 export_trimmed_video = None
@@ -75,7 +76,7 @@ _HEAVY_LOADED = False
 
 def _load_heavy_modules(progress_cb=None):
     """Import heavy plotting & computer-vision dependencies (safe to run behind SplashFrame)."""
-    global matplotlib, FigureCanvas, Figure, Rectangle
+    global matplotlib, FigureCanvas, Figure, Rectangle, Line2D
     global detector, parse_config_line, export_trimmed_video, FreeClimber_main, _HEAVY_LOADED
     if _HEAVY_LOADED:
         return
@@ -94,10 +95,12 @@ def _load_heavy_modules(progress_cb=None):
     from matplotlib.backends.backend_wxagg import FigureCanvasWxAgg as _FigureCanvas
     from matplotlib.figure import Figure as _Figure
     from matplotlib.patches import Rectangle as _Rectangle
+    from matplotlib.lines import Line2D as _Line2D
     matplotlib = _mpl
     FigureCanvas = _FigureCanvas
     Figure = _Figure
     Rectangle = _Rectangle
+    Line2D = _Line2D
 
     if progress_cb:
         progress_cb(0.70, 'splash_det')
@@ -763,6 +766,16 @@ class main_gui(wx.Frame):
         self._roi_bg = None
         self._preview_im = None
         self.rect = None
+        self._roi_handles_artist = None
+        self._drag_mode = None
+        self._drag_started = False
+        self._drag_press_disp = None
+        self._drag_press_data = None
+        self._drag_orig_rect = None
+        self._drag_orig_vials = None
+        self._auto_vial_artists = []
+        self.auto_vial_boxes_abs = None
+        self.vial_boxes_rel = None
         self.axes = []
         self.x0, self.y0, self.x1, self.y1 = 0, 0, 0, 0
 
@@ -949,6 +962,10 @@ class main_gui(wx.Frame):
         self.input_pixel_to_cm = self._make_input(self.card_cal, '1', 84)
         self._add_field_row(self.card_cal, self.lbl_px_cm, self.input_pixel_to_cm, 'tip_px_cm')
 
+        self.lbl_vial_size = self._make_label(self.card_cal)
+        self.input_vial_w_cm = self._make_input(self.card_cal, '2.5', 84)
+        self._add_field_row(self.card_cal, self.lbl_vial_size, self.input_vial_w_cm, 'tip_vial_size')
+
         self.lbl_fps = self._make_label(self.card_cal)
         self.input_frame_rate = self._make_input(self.card_cal, '25', 84)
         self.input_frame_rate.Bind(wx.EVT_TEXT, self._on_fps_edited)
@@ -968,6 +985,16 @@ class main_gui(wx.Frame):
         self.lbl_roi_hint.SetForegroundColour(Theme.TEXT_MUTED)
         self.lbl_roi_hint.SetBackgroundColour(Theme.SURFACE)
         self.card_roi.body.Add(self.lbl_roi_hint, 0, wx.BOTTOM, d(6))
+
+        self.button_auto_vials = FlatButton(self.card_roi, variant='accent_soft', size=wx.Size(-1, 30))
+        self.button_auto_vials.Bind(wx.EVT_BUTTON, self.OnButton_AutoDetectVials)
+        self.card_roi.body.Add(self.button_auto_vials, 0, wx.EXPAND | wx.BOTTOM, d(8))
+        self._tooltip_bindings.append((self.button_auto_vials, 'tip_auto_vials'))
+
+        self.lbl_vials = self._make_label(self.card_roi)
+        self.input_vials = self._make_input(self.card_roi, '1', 84)
+        self.input_vials.Bind(wx.EVT_TEXT, self._on_vials_manual_edit)
+        self._add_field_row(self.card_roi, self.lbl_vials, self.input_vials, 'tip_vials')
 
         roi_grid = wx.FlexGridSizer(2, 4, d(6), d(6))
         roi_grid.AddGrowableCol(1, 1)
@@ -992,6 +1019,8 @@ class main_gui(wx.Frame):
         self.checkBox_fixed_ROI = wx.CheckBox(self.card_roi, label='')
         self.checkBox_fixed_ROI.SetFont(Theme.font(8.5))
         self.checkBox_fixed_ROI.SetBackgroundColour(Theme.SURFACE)
+        self.checkBox_fixed_ROI.SetValue(False)
+        self.checkBox_fixed_ROI.Bind(wx.EVT_CHECKBOX, self._on_fixed_roi_toggled)
         self.card_roi.body.Add(self.checkBox_fixed_ROI, 0)
         self._tooltip_bindings.append((self.checkBox_fixed_ROI, 'tip_fixed_roi'))
         sb_sizer.Add(self.card_roi, 0, wx.EXPAND | wx.BOTTOM, d(10))
@@ -1033,9 +1062,6 @@ class main_gui(wx.Frame):
 
         # Card 4: Analysis & Filtering
         self.card_ana = CardPanel(self.sidebar, title='', pad=10)
-        self.lbl_vials = self._make_label(self.card_ana)
-        self.input_vials = self._make_input(self.card_ana, '1', 84)
-        self._add_field_row(self.card_ana, self.lbl_vials, self.input_vials, 'tip_vials')
 
         self.lbl_window = self._make_label(self.card_ana)
         self.input_window = self._make_input(self.card_ana, '50', 84)
@@ -1115,6 +1141,11 @@ class main_gui(wx.Frame):
         self.checkBox_save_test_files.SetValue(False)
         action_card.body.Add(self.checkBox_save_test_files, 0, wx.BOTTOM, d(8))
         self._tooltip_bindings.append((self.checkBox_save_test_files, 'tip_save_on_test'))
+
+        self.button_auto_run = FlatButton(action_card, variant='accent_soft', size=wx.Size(-1, 32))
+        self.button_auto_run.Bind(wx.EVT_BUTTON, self.OnButton_AutoDetectAndRun)
+        action_card.body.Add(self.button_auto_run, 0, wx.EXPAND | wx.BOTTOM, d(6))
+        self._tooltip_bindings.append((self.button_auto_run, 'tip_auto_run'))
 
         self.button_test_parameters = FlatButton(action_card, variant='primary', size=wx.Size(-1, 36))
         self.button_test_parameters.Bind(wx.EVT_BUTTON, self.OnButton_testParButton)
@@ -1261,9 +1292,11 @@ class main_gui(wx.Frame):
         self.card_proj.set_title(self._t('sec_project'))
 
         self.lbl_px_cm.SetLabel(self._t('lbl_px_cm'))
+        self.lbl_vial_size.SetLabel(self._t('lbl_vial_size'))
         self.lbl_fps.SetLabel(self._t('lbl_fps'))
         self.input_convert_to_cm_sec.SetLabel(self._t('chk_cm_sec'))
         self.lbl_roi_hint.SetLabel(self._t('roi_hint'))
+        self.button_auto_vials.SetLabel(self._t('btn_auto_vials'))
         self.lbl_x.SetLabel(self._t('lbl_x'))
         self.lbl_y.SetLabel(self._t('lbl_y'))
         self.lbl_w.SetLabel(self._t('lbl_w'))
@@ -1288,6 +1321,7 @@ class main_gui(wx.Frame):
         self.button_browse_proj.SetLabel(self._t('btn_dir'))
 
         self.checkBox_save_test_files.SetLabel(self._t('chk_save_on_test').replace('&', '&&'))
+        self.button_auto_run.SetLabel(self._t('btn_auto_run'))
         self.button_test_parameters.SetLabel(self._t('btn_run_test'))
         self.button_reload_video.SetLabel(self._t('btn_back_roi'))
         self.button_view_results.SetLabel(self._t('btn_view_results'))
@@ -1555,7 +1589,7 @@ class main_gui(wx.Frame):
         """Re-apply tight_layout cleanly when SpeedSummaryBar changes height."""
         if self._view_mode == 'results' and self.figure and len(self.axes) == 6:
             try:
-                self.figure.tight_layout(pad=0.9, h_pad=0.8)
+                self.figure.tight_layout(pad=1.2, h_pad=0.9)
                 self.canvas.draw_idle()
             except Exception:
                 pass
@@ -1572,10 +1606,21 @@ class main_gui(wx.Frame):
         summary = self.detector.get_vial_speeds_summary()
         unit = summary['unit_zh'] if self.lang == 'zh' else summary['unit_en']
         lines = ['Vial_ID\tSpeed (%s)\tR_value\tFirst_Frame\tLast_Frame' % unit]
+        vial_slopes = []
         for it in summary['items']:
+            if not it.get('is_all'):
+                vial_slopes.append(float(it['slope']))
             lines.append('%s\t%.4f\t%.4f\t%d\t%d' % (
                 it['vial_id'], it['slope'], it['r_value'], it['first_frame'], it['last_frame']
             ))
+        if vial_slopes:
+            mean_v = sum(vial_slopes) / len(vial_slopes)
+            if len(vial_slopes) >= 2:
+                sd_v = (sum((x - mean_v) ** 2 for x in vial_slopes) / (len(vial_slopes) - 1)) ** 0.5
+            else:
+                sd_v = 0.0
+            lines.append('Mean_of_Vials\t%.4f\t\t\t' % mean_v)
+            lines.append('SD_of_Vials\t%.4f\t\t\t' % sd_v)
         if wx.TheClipboard.Open():
             wx.TheClipboard.SetData(wx.TextDataObject('\n'.join(lines)))
             wx.TheClipboard.Close()
@@ -1642,6 +1687,8 @@ class main_gui(wx.Frame):
         self.button_batch_process.Enable(not busy)
         self.button_reload_video.Enable((not busy) and has_video)
         self.button_view_results.Enable((not busy) and self._has_results)
+        self.button_auto_vials.Enable((not busy) and has_video)
+        self.button_auto_run.Enable((not busy) and has_video)
         self.button_test_parameters.Enable((not busy) and has_video)
         self.button_store_parameters.Enable((not busy) and has_video)
         self.speed_bar.set_busy(busy)
@@ -1680,6 +1727,16 @@ class main_gui(wx.Frame):
 
         for name, ctrl in self.bool_controls:
             variables.append('%s=%s' % (name, str(bool(ctrl.GetValue()))))
+
+        ## Pass exact per-vial boxes when auto-detected and matching current vial count
+        try:
+            n_v = int(float(self.input_vials.GetValue()))
+        except Exception:
+            n_v = 0
+        if self.vial_boxes_rel and len(self.vial_boxes_rel) == n_v:
+            variables.append('vial_boxes=%r' % self.vial_boxes_rel)
+        else:
+            variables.append('vial_boxes=None')
         return variables
 
     def open_video_path(self, path):
@@ -1734,20 +1791,237 @@ class main_gui(wx.Frame):
             (self.x0, self.y0),
             max(1, self.x1 - self.x0),
             max(1, self.y1 - self.y0),
-            fill=False, ec='#EF4444', lw=2.0,
+            fill=False, ec='#EF4444', lw=2.0, zorder=5,
         )
         self.axes[0].add_patch(self.rect)
+        self._roi_handles_artist = Line2D(
+            [], [], linestyle='None', marker='s', markersize=6.5,
+            markerfacecolor='#FFFFFF', markeredgecolor='#EF4444',
+            markeredgewidth=1.6, zorder=6,
+        )
+        self.axes[0].add_line(self._roi_handles_artist)
+        self._update_roi_handles_data()
+        self._draw_auto_vial_overlays()
         self.figure.tight_layout()
         self.canvas.draw()
         self.update_ROIdisp()
         self._update_timeline_readout()
         self.checkBox_fixed_ROI.Enable(True)
 
+    def _is_sub_roi(self):
+        if self.detector is None:
+            return False
+        rx0, rx1 = min(self.x0, self.x1), max(self.x0, self.x1)
+        ry0, ry1 = min(self.y0, self.y1), max(self.y0, self.y1)
+        return ((rx1 - rx0) < self.detector.width * 0.96) or ((ry1 - ry0) < self.detector.height * 0.96)
+
+    def _update_roi_handles_data(self):
+        if self._roi_handles_artist is None:
+            return
+        show = (
+            self._roi_mode
+            and self.detector is not None
+            and (not self.checkBox_fixed_ROI.GetValue())
+            and self._is_sub_roi()
+        )
+        if not show:
+            self._roi_handles_artist.set_data([], [])
+            self._roi_handles_artist.set_visible(False)
+            return
+        rx0, rx1 = min(self.x0, self.x1), max(self.x0, self.x1)
+        ry0, ry1 = min(self.y0, self.y1), max(self.y0, self.y1)
+        xm = 0.5 * (rx0 + rx1)
+        ym = 0.5 * (ry0 + ry1)
+        self._roi_handles_artist.set_data(
+            [rx0, xm, rx1, rx1, rx1, xm, rx0, rx0],
+            [ry0, ry0, ry0, ym, ry1, ry1, ry1, ym],
+        )
+        self._roi_handles_artist.set_visible(True)
+
+    def _on_fixed_roi_toggled(self, event):
+        if self._roi_mode and self.canvas is not None:
+            self._update_roi_handles_data()
+            self._roi_bg = None
+            self.canvas.draw_idle()
+        event.Skip()
+
+    def _clear_auto_vial_boxes(self, redraw=False):
+        self.auto_vial_boxes_abs = None
+        self.vial_boxes_rel = None
+        for art in self._auto_vial_artists:
+            try:
+                art.remove()
+            except Exception:
+                pass
+        self._auto_vial_artists = []
+        if redraw and self._roi_mode and self.canvas:
+            self._draw_auto_vial_overlays()
+            self._roi_bg = None
+            self.canvas.draw_idle()
+
+    def _draw_auto_vial_overlays(self):
+        for art in self._auto_vial_artists:
+            try:
+                art.remove()
+            except Exception:
+                pass
+        self._auto_vial_artists = []
+        if not self._roi_mode or not self.axes:
+            return
+        ax = self.axes[0]
+        rx0, rx1 = min(self.x0, self.x1), max(self.x0, self.x1)
+        ry0, ry1 = min(self.y0, self.y1), max(self.y0, self.y1)
+        h = max(1, ry1 - ry0)
+        if self.auto_vial_boxes_abs:
+            for idx, (xl, xr) in enumerate(self.auto_vial_boxes_abs, start=1):
+                patch = Rectangle(
+                    (xl, ry0), max(1, xr - xl), h,
+                    fill=False, ec='#10B981', lw=1.6, ls='--', zorder=4,
+                )
+                ax.add_patch(patch)
+                txt = ax.text(
+                    (xl + xr) / 2.0, ry0 + 12,
+                    'V%d' % idx,
+                    ha='center', va='top', fontsize=8.0, fontweight='bold',
+                    color='#FFFFFF', zorder=4,
+                    bbox=dict(boxstyle='round,pad=0.18', fc='#10B981', ec='none', alpha=0.88),
+                )
+                self._auto_vial_artists.extend([patch, txt])
+        elif self._is_sub_roi():
+            # Show subtle equal-width vial dividers when manually boxed with vials > 1
+            try:
+                n_v = int(float(self.input_vials.GetValue()))
+            except Exception:
+                n_v = 1
+            if 1 < n_v <= 24 and (rx1 - rx0) >= n_v * 12:
+                step = (rx1 - rx0) / float(n_v)
+                for i in range(1, n_v):
+                    xv = rx0 + i * step
+                    ln = Line2D(
+                        [xv, xv], [ry0, ry1],
+                        color='#38BDF8', lw=1.2, ls=':', alpha=0.85, zorder=4,
+                    )
+                    ax.add_line(ln)
+                    self._auto_vial_artists.append(ln)
+
+    def _on_vials_manual_edit(self, event):
+        if self.vial_boxes_rel is not None:
+            try:
+                n_v = int(float(self.input_vials.GetValue()))
+                if n_v != len(self.vial_boxes_rel):
+                    self._clear_auto_vial_boxes(redraw=True)
+            except Exception:
+                self._clear_auto_vial_boxes(redraw=True)
+        elif self._roi_mode and self.canvas is not None:
+            self._draw_auto_vial_overlays()
+            self._roi_bg = None
+            self.canvas.draw_idle()
+        event.Skip()
+
+    def _get_vial_width_cm(self):
+        try:
+            vw = float(self.input_vial_w_cm.GetValue())
+            if vw <= 0:
+                vw = 2.5
+        except Exception:
+            vw = 2.5
+        return vw
+
+    def _run_auto_detect(self, then_run_test=False):
+        if self._busy or self.detector is None:
+            return
+        self._stop_playback()
+        vw = self._get_vial_width_cm()
+        c0, cn = int(self.crop_0), int(self.crop_n)
+        self._set_busy(True, self._t('status_auto_detecting', w=vw))
+
+        def _worker():
+            try:
+                res = self.detector.auto_detect_vials(
+                    vial_width_cm=vw,
+                    crop_0=c0,
+                    crop_n=cn,
+                )
+                wx.CallAfter(self._on_auto_detect_done, res, then_run_test, None)
+            except Exception as exc:
+                wx.CallAfter(self._on_auto_detect_done, None, then_run_test, exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_auto_detect_done(self, res, then_run_test, error):
+        self._set_busy(False)
+        if error is not None or res is None:
+            wx.MessageBox(
+                self._t('msg_auto_fail_body', err=error),
+                self._t('msg_auto_fail_title'),
+                wx.OK | wx.ICON_WARNING,
+                self,
+            )
+            return
+
+        # Populate ROI, Vial count, auto-calibrated px/cm, and cm/s unit automatically!
+        self.x0, self.y0 = res['x'], res['y']
+        self.x1, self.y1 = res['x'] + res['w'], res['y'] + res['h']
+        self.auto_vial_boxes_abs = res['vial_boxes_abs']
+        self.vial_boxes_rel = res['vial_boxes_rel']
+
+        self.input_x.ChangeValue(str(res['x']))
+        self.input_y.ChangeValue(str(res['y']))
+        self.input_w.ChangeValue(str(res['w']))
+        self.input_h.ChangeValue(str(res['h']))
+        self.input_vials.ChangeValue(str(res['vials']))
+        self.input_pixel_to_cm.ChangeValue(str(res['pixel_to_cm']))
+        self.input_convert_to_cm_sec.SetValue(True)
+
+        # Jump video preview to the detected steady experiment start frame so the settled rack aligns 1:1 with boxes!
+        exp_start = int(res.get('experiment_start_frame', self.crop_0))
+        exp_end = int(res.get('experiment_end_frame', self.crop_n))
+        exp_start = max(0, min(exp_start, self.detector.n_frames - 1))
+        exp_end = max(exp_start + 2, min(exp_end, self.detector.n_frames))
+
+        if res.get('has_pre_tap') or res.get('has_post_disturb'):
+            self.crop_0 = exp_start
+            self.crop_n = exp_end
+            self.timeline.set_range(self.crop_0, self.crop_n, notify=False)
+            self.input_blank_0.ChangeValue(str(self.crop_0))
+            self.input_blank_n.ChangeValue(str(self.crop_n))
+            fps = self._get_fps_value()
+            new_check = min(self.crop_n - 1, self.crop_0 + max(1, int(round(fps * 2.0))))
+            self.input_check_frame.ChangeValue(str(new_check))
+            self.timeline.set_check_frame(new_check)
+
+        self.current_frame = exp_start
+        self.timeline.set_current_frame(exp_start, notify=False)
+
+        # Render green per-vial boxes immediately on the settled experiment-start frame
+        self._render_roi_view(reset_roi=False, frame_idx=exp_start)
+        self.status_bar.SetStatusText(
+            self._t(
+                'status_auto_detected',
+                n=res['vials'],
+                w_px=res['median_vial_w_px'],
+                px_cm=res['pixel_to_cm'],
+                f=exp_start,
+            ),
+            0,
+        )
+
+        if then_run_test:
+            wx.CallAfter(self.OnButton_testParButton, None)
+
+    def OnButton_AutoDetectVials(self, event):
+        self._run_auto_detect(then_run_test=False)
+
+    def OnButton_AutoDetectAndRun(self, event):
+        self._run_auto_detect(then_run_test=True)
+
     def _on_canvas_draw(self, event):
         if self._roi_mode and self.rect is not None and self.axes:
             if self.rect.get_animated():
                 self._roi_bg = self.canvas.copy_from_bbox(self.axes[0].bbox)
                 self.axes[0].draw_artist(self.rect)
+                if self._roi_handles_artist is not None and self._roi_handles_artist.get_visible():
+                    self.axes[0].draw_artist(self._roi_handles_artist)
                 self.canvas.blit(self.axes[0].bbox)
 
     def load_video(self, force_decode=False):
@@ -1760,9 +2034,10 @@ class main_gui(wx.Frame):
             self.status_bar.SetStatusText(self._t('status_roi_back'), 0)
             return
 
-        # New video clears previous video's cached results
+        # New video clears previous video's cached results & auto-vial boxes
         self._has_results = False
         self._results_artists = None
+        self._clear_auto_vial_boxes(redraw=False)
         self.update_names()
         vars_snapshot = self.update_variables()
         target_video = self.video_file
@@ -1842,8 +2117,68 @@ class main_gui(wx.Frame):
         return False
 
     # ------------------------------------------------------------------
-    # Blitted Interactive ROI Selection
+    # Blitted Interactive 8-Handle ROI Selection (Resize / Move / Draw)
     # ------------------------------------------------------------------
+    def _hit_test_roi(self, event):
+        """Determine interaction mode ('nw','ne','sw','se','n','s','w','e','move','new') at mouse event."""
+        if (not self._roi_mode) or self.detector is None or not self.axes:
+            return 'new'
+        if event.xdata is None or event.ydata is None:
+            return 'new'
+        if self.checkBox_fixed_ROI.GetValue():
+            return 'move'
+        if not self._is_sub_roi():
+            return 'new'
+
+        ax = self.axes[0]
+        rx0, rx1 = min(self.x0, self.x1), max(self.x0, self.x1)
+        ry0, ry1 = min(self.y0, self.y1), max(self.y0, self.y1)
+        # Convert ROI corners to display pixels (note: imshow has inverted y-axis, so p0[1] > p1[1])
+        p_tl = ax.transData.transform((rx0, ry0))
+        p_br = ax.transData.transform((rx1, ry1))
+        lx, rx_d = min(p_tl[0], p_br[0]), max(p_tl[0], p_br[0])
+        by_d, ty_d = min(p_tl[1], p_br[1]), max(p_tl[1], p_br[1])  # ty_d = top edge (ry0), by_d = bottom edge (ry1)
+        mx, my = float(event.x), float(event.y)
+        hit = 10.0
+
+        # Corners first
+        if abs(mx - lx) <= hit and abs(my - ty_d) <= hit:
+            return 'nw'
+        if abs(mx - rx_d) <= hit and abs(my - ty_d) <= hit:
+            return 'ne'
+        if abs(mx - lx) <= hit and abs(my - by_d) <= hit:
+            return 'sw'
+        if abs(mx - rx_d) <= hit and abs(my - by_d) <= hit:
+            return 'se'
+        # Edges
+        if (lx - hit) <= mx <= (rx_d + hit) and abs(my - ty_d) <= hit:
+            return 'n'
+        if (lx - hit) <= mx <= (rx_d + hit) and abs(my - by_d) <= hit:
+            return 's'
+        if (by_d - hit) <= my <= (ty_d + hit) and abs(mx - lx) <= hit:
+            return 'w'
+        if (by_d - hit) <= my <= (ty_d + hit) and abs(mx - rx_d) <= hit:
+            return 'e'
+        # Inside sub-ROI -> smooth move
+        if lx < mx < rx_d and by_d < my < ty_d:
+            return 'move'
+        return 'new'
+
+    def _set_roi_cursor_for_mode(self, mode):
+        cmap = {
+            'nw': wx.CURSOR_SIZENWSE,
+            'se': wx.CURSOR_SIZENWSE,
+            'ne': wx.CURSOR_SIZENESW,
+            'sw': wx.CURSOR_SIZENESW,
+            'w': wx.CURSOR_SIZEWE,
+            'e': wx.CURSOR_SIZEWE,
+            'n': wx.CURSOR_SIZENS,
+            's': wx.CURSOR_SIZENS,
+            'move': wx.CURSOR_SIZING,
+            'new': wx.CURSOR_CROSS,
+        }
+        self.canvas.SetCursor(wx.Cursor(cmap.get(mode, wx.CURSOR_CROSS)))
+
     def ChangeCursor(self, event):
         if self._roi_mode:
             self.canvas.SetCursor(wx.Cursor(wx.CURSOR_CROSS))
@@ -1856,6 +2191,8 @@ class main_gui(wx.Frame):
             return
         self.canvas.restore_region(self._roi_bg)
         self.axes[0].draw_artist(self.rect)
+        if self._roi_handles_artist is not None and self._roi_handles_artist.get_visible():
+            self.axes[0].draw_artist(self._roi_handles_artist)
         self.canvas.blit(self.axes[0].bbox)
 
     def _on_roi_text_commit(self, event):
@@ -1878,6 +2215,9 @@ class main_gui(wx.Frame):
             self.rect.set_xy((self.x0, self.y0))
             self.rect.set_width(w)
             self.rect.set_height(h)
+            self._update_roi_handles_data()
+            self._draw_auto_vial_overlays()
+            self._roi_bg = None
             self.canvas.draw_idle()
         except Exception:
             pass
@@ -1885,55 +2225,98 @@ class main_gui(wx.Frame):
     def draw_rectangle(self, event):
         if (not self._roi_mode) or self._busy or event.inaxes is None:
             return
-        if event.xdata is None or event.ydata is None:
+        if event.xdata is None or event.ydata is None or getattr(event, 'button', 1) != 1:
             return
         self._stop_playback()
-        self.status_bar.SetStatusText(self._t('status_roi_drag'), 0)
+
+        mode = self._hit_test_roi(event)
         self.pressed = True
-        if self.checkBox_fixed_ROI.IsEnabled():
+        self._drag_mode = mode
+        self._drag_started = False
+        self._drag_press_disp = (float(event.x), float(event.y))
+        self._drag_press_data = (float(event.xdata), float(event.ydata))
+        rx0, rx1 = min(self.x0, self.x1), max(self.x0, self.x1)
+        ry0, ry1 = min(self.y0, self.y1), max(self.y0, self.y1)
+        self._drag_orig_rect = (rx0, ry0, rx1, ry1)
+        self._drag_orig_vials = list(self.auto_vial_boxes_abs) if self.auto_vial_boxes_abs else None
+        self._set_roi_cursor_for_mode(mode)
+
+    def _begin_roi_blit(self):
+        """Enter fast blitting mode once actual mouse drag begins (protects against stray single clicks)."""
+        self._drag_started = True
+        self.status_bar.SetStatusText(self._t('status_roi_drag'), 0)
+        # Hide green/guide overlays during drag so blit background stays spotless
+        for art in self._auto_vial_artists:
             try:
-                self.x0 = int(round(event.xdata))
-                self.y0 = int(round(event.ydata))
-                if self.checkBox_fixed_ROI.GetValue():
-                    w = int(float(self.input_w.GetValue()))
-                    h = int(float(self.input_h.GetValue()))
-                    self.x1 = self.x0 + w
-                    self.y1 = self.y0 + h
-                    self.rect.set_xy((self.x0, self.y0))
-                    self.rect.set_width(w)
-                    self.rect.set_height(h)
-                    self.canvas.draw()
-                    self.update_ROIdisp()
-                else:
-                    self.rect.set_animated(True)
-                    self.canvas.draw()
-                    self._roi_bg = self.canvas.copy_from_bbox(self.axes[0].bbox)
-                    self.x1, self.y1 = self.x0, self.y0
-                    self.rect.set_xy((self.x0, self.y0))
-                    self.rect.set_width(0)
-                    self.rect.set_height(0)
-                    self._blit_rect()
+                art.set_visible(False)
             except Exception:
                 pass
+        self.rect.set_animated(True)
+        if self._roi_handles_artist is not None:
+            self._roi_handles_artist.set_animated(True)
+        self.canvas.draw()
+        self._roi_bg = self.canvas.copy_from_bbox(self.axes[0].bbox)
 
     def on_motion(self, event):
-        if not (self.pressed and self._roi_mode and self.checkBox_fixed_ROI.IsEnabled()
-                and not self.checkBox_fixed_ROI.GetValue()):
+        if (not self._roi_mode) or self._busy or self.detector is None:
+            return
+        if not self.pressed:
+            if event.inaxes is not None and event.xdata is not None and event.ydata is not None:
+                self._set_roi_cursor_for_mode(self._hit_test_roi(event))
             return
         if event.xdata is None or event.ydata is None:
             return
+
+        # Require >= 3 display pixels of movement before mutating ROI (prevents stray clicks wiping/jumping box)
+        if not self._drag_started:
+            dx_d = float(event.x) - self._drag_press_disp[0]
+            dy_d = float(event.y) - self._drag_press_disp[1]
+            if (dx_d * dx_d + dy_d * dy_d) < 9.0:
+                return
+            self._begin_roi_blit()
+
         try:
-            x1 = int(round(event.xdata))
-            y1 = int(round(event.ydata))
-            if x1 != self.x1 or y1 != self.y1:
-                self.x1, self.y1 = x1, y1
-                rx0, rx1 = min(self.x0, self.x1), max(self.x0, self.x1)
-                ry0, ry1 = min(self.y0, self.y1), max(self.y0, self.y1)
-                self.rect.set_xy((rx0, ry0))
-                self.rect.set_width(rx1 - rx0)
-                self.rect.set_height(ry1 - ry0)
-                self._blit_rect()
-                self.update_ROIdisp()
+            W, H = self.detector.width, self.detector.height
+            ox0, oy0, ox1, oy1 = self._drag_orig_rect
+            px, py = self._drag_press_data
+            cx, cy = float(event.xdata), float(event.ydata)
+            mode = self._drag_mode
+
+            if mode == 'new':
+                nx0 = max(0, min(W, int(round(px))))
+                ny0 = max(0, min(H, int(round(py))))
+                nx1 = max(0, min(W, int(round(cx))))
+                ny1 = max(0, min(H, int(round(cy))))
+                rx0, rx1 = min(nx0, nx1), max(nx0, nx1)
+                ry0, ry1 = min(ny0, ny1), max(ny0, ny1)
+            elif mode == 'move':
+                bw = ox1 - ox0
+                bh = oy1 - oy0
+                dx = int(round(cx - px))
+                dy = int(round(cy - py))
+                rx0 = max(0, min(W - bw, ox0 + dx))
+                ry0 = max(0, min(H - bh, oy0 + dy))
+                rx1 = rx0 + bw
+                ry1 = ry0 + bh
+            else:
+                rx0, ry0, rx1, ry1 = ox0, oy0, ox1, oy1
+                min_sz = 12
+                if 'w' in mode:
+                    rx0 = max(0, min(rx1 - min_sz, int(round(cx))))
+                if 'e' in mode:
+                    rx1 = min(W, max(rx0 + min_sz, int(round(cx))))
+                if 'n' in mode:
+                    ry0 = max(0, min(ry1 - min_sz, int(round(cy))))
+                if 's' in mode:
+                    ry1 = min(H, max(ry0 + min_sz, int(round(cy))))
+
+            self.x0, self.y0, self.x1, self.y1 = rx0, ry0, rx1, ry1
+            self.rect.set_xy((rx0, ry0))
+            self.rect.set_width(max(1, rx1 - rx0))
+            self.rect.set_height(max(1, ry1 - ry0))
+            self._update_roi_handles_data()
+            self._blit_rect()
+            self.update_ROIdisp()
         except Exception:
             pass
 
@@ -1941,30 +2324,57 @@ class main_gui(wx.Frame):
         if not self.pressed:
             return
         self.pressed = False
-        if not self._roi_mode:
+        was_started = self._drag_started
+        mode = self._drag_mode
+        orig_rect = self._drag_orig_rect
+        orig_vials = self._drag_orig_vials
+        self._drag_started = False
+        self._drag_mode = None
+
+        if (not self._roi_mode) or (not was_started):
             return
 
-        if self.checkBox_fixed_ROI.IsEnabled() and not self.checkBox_fixed_ROI.GetValue():
-            if event.xdata is not None and event.ydata is not None:
-                self.x1 = int(round(event.xdata))
-                self.y1 = int(round(event.ydata))
-            rx0 = max(0, min(self.x0, self.x1))
-            ry0 = max(0, min(self.y0, self.y1))
-            rx1 = min(self.detector.width, max(self.x0, self.x1))
-            ry1 = min(self.detector.height, max(self.y0, self.y1))
-            if rx1 > rx0 and ry1 > ry0:
-                self.x0, self.y0, self.x1, self.y1 = rx0, ry0, rx1, ry1
-                self.rect.set_xy((self.x0, self.y0))
-                self.rect.set_width(self.x1 - self.x0)
-                self.rect.set_height(self.y1 - self.y0)
-            self.rect.set_animated(False)
-            self._roi_bg = None
-            self.canvas.draw()
-            self.update_ROIdisp()
+        rx0 = max(0, min(self.x0, self.x1))
+        ry0 = max(0, min(self.y0, self.y1))
+        rx1 = min(self.detector.width, max(self.x0, self.x1))
+        ry1 = min(self.detector.height, max(self.y0, self.y1))
+
+        # Reject tiny accidental new boxes (< 8x8 px) by restoring previous ROI
+        if mode == 'new' and ((rx1 - rx0) < 8 or (ry1 - ry0) < 8) and orig_rect is not None:
+            rx0, ry0, rx1, ry1 = orig_rect
+
+        self.x0, self.y0, self.x1, self.y1 = rx0, ry0, rx1, ry1
+        self.rect.set_xy((rx0, ry0))
+        self.rect.set_width(max(1, rx1 - rx0))
+        self.rect.set_height(max(1, ry1 - ry0))
+        self.rect.set_animated(False)
+        if self._roi_handles_artist is not None:
+            self._roi_handles_artist.set_animated(False)
+        self._roi_bg = None
+
+        # Keep auto-detected green vial boxes synced on vertical resize (n/s) or move;
+        # clear them when user resizes horizontally or draws a fresh manual box.
+        if orig_vials:
+            if mode in ('n', 's'):
+                self.auto_vial_boxes_abs = orig_vials
+                self.vial_boxes_rel = [[int(a - rx0), int(b - rx0)] for a, b in orig_vials]
+            elif mode == 'move' and orig_rect is not None:
+                dx = rx0 - orig_rect[0]
+                W = self.detector.width
+                shifted = [(max(0, min(W - 1, a + dx)), max(1, min(W, b + dx))) for a, b in orig_vials]
+                self.auto_vial_boxes_abs = shifted
+                self.vial_boxes_rel = [[int(a - rx0), int(b - rx0)] for a, b in shifted]
+            else:
+                self.auto_vial_boxes_abs = None
+                self.vial_boxes_rel = None
+
+        self._update_roi_handles_data()
+        self._draw_auto_vial_overlays()
+        self.canvas.draw()
+        self.update_ROIdisp()
 
         self.status_bar.SetStatusText(
-            self._t('status_roi_set', x=min(self.x0, self.x1), y=min(self.y0, self.y1),
-                    w=abs(self.x1 - self.x0), h=abs(self.y1 - self.y0)),
+            self._t('status_roi_set', x=rx0, y=ry0, w=rx1 - rx0, h=ry1 - ry0),
             0,
         )
 
@@ -2048,7 +2458,7 @@ class main_gui(wx.Frame):
         self._results_artists = self.detector.render_parameter_testing_plots(
             self.axes, lang=self.lang, check_frame_override=self.current_frame
         )
-        self.figure.tight_layout(pad=0.9, h_pad=0.8)
+        self.figure.tight_layout(pad=1.2, h_pad=0.9)
         self.canvas.draw()
 
     def _on_test_complete(self, elapsed, error):
@@ -2156,6 +2566,17 @@ class main_gui(wx.Frame):
 
         if 'check_frame' in vals and self.detector is not None:
             self.timeline.set_check_frame(int(float(vals['check_frame'])))
+
+        vb = vals.get('vial_boxes')
+        if isinstance(vb, (list, tuple)) and len(vb) > 0:
+            self.vial_boxes_rel = [[int(b[0]), int(b[1])] for b in vb]
+            try:
+                rx = int(float(self.input_x.GetValue()))
+                self.auto_vial_boxes_abs = [(rx + int(b[0]), rx + int(b[1])) for b in vb]
+            except Exception:
+                self.auto_vial_boxes_abs = None
+        else:
+            self._clear_auto_vial_boxes(redraw=False)
 
         self.last_saved_cfg = cfg_path
         if self._roi_mode and self.detector is not None:

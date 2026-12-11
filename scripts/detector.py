@@ -6,7 +6,7 @@
 ## Date      : December 2020
 ## Purpose   : Script contains main functions used in FreeClimber package, as well as added functionality
 
-version = '0.6.0'
+version = '0.7.0'
 publication = False
 
 import ast
@@ -22,6 +22,7 @@ import pandas as pd
 import trackpy as tp
 from scipy.stats import linregress
 from scipy.signal import find_peaks, peak_prominences
+from scipy.ndimage import gaussian_filter1d, uniform_filter, uniform_filter1d, binary_opening
 
 import matplotlib
 import matplotlib.pyplot as plt
@@ -294,6 +295,7 @@ class detector(object):
         self.video_file = self.check_video(video_file)
         self.first_frame_rgb = None
         self.frame_rate_detected = None
+        self.vial_boxes = None
 
         ## Load variables
         if variables is not None:
@@ -643,6 +645,462 @@ class detector(object):
                 return cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB)
             return np.repeat(frame[:, :, np.newaxis], 3, axis=2)
         return frame
+
+    def auto_detect_vials(self, vial_width_cm=2.5, vial_height_cm=None, crop_0=None, crop_n=None):
+        """Automatically detect active vials, individual bounding boxes, ROI, and pixel_to_cm calibration.
+
+        Pipeline:
+          1. Sample up to 80 frames in [crop_0, crop_n) and build an exact median background `bg`.
+          2. Remove per-frame horizontal rolling-shutter flicker bands (`raw - row_median`) and
+             automatically reject hand-tapping / camera-shake frames.
+          3. Compute a robust fly-scale high-pass motion map across steady frames to locate the
+             vertical climbing zone [y0, y1] and active horizontal span [x0_act, x1_act].
+          4. Build a vertical glass-wall profile (`|Sobel-X| + dark-wall dip`) on clean `bg[y0:y1]`.
+          5. Use periodic glass-wall comb matching (for tightly packed multi-vial racks) with
+             active-fly filtering, or fall back to motion-segment + wall-valley splitting for
+             sparse / single-vial layouts.
+          6. Calibrate `pixel_to_cm` from median outer glass width (`vial_width_cm`, default 2.5 cm).
+        """
+        if self.image_stack is None or len(self.image_stack) < 2:
+            raise RuntimeError("No video frames loaded for auto-detection.")
+
+        n_total, H, W = self.image_stack.shape[:3]
+        c0 = 0 if crop_0 is None else max(0, min(int(crop_0), n_total - 2))
+        cn = n_total if crop_n is None else max(c0 + 2, min(int(crop_n), n_total))
+        sub_stack = self.image_stack[c0:cn]
+        if sub_stack.ndim == 4:
+            sub_stack = np.tensordot(
+                sub_stack, np.array([0.2989, 0.5870, 0.1140], dtype=np.float32), axes=([-1], [0])
+            ).astype(np.uint8)
+
+        # 1. Detect the main steady climbing segment [seg_start, seg_end] inside sub_stack
+        #    (automatically skips pre-tap rack repositioning / hand tapping and post-assay hand reach-in)
+        n_span = sub_stack.shape[0]
+        n_probe = min(100, n_span)
+        probe_idx = np.linspace(0, n_span - 1, n_probe, dtype=int)
+        probe_sub = sub_stack[probe_idx]
+
+        step_frac = np.zeros(len(probe_sub), dtype=np.float32)
+        for i_p in range(1, len(probe_sub)):
+            raw_s = probe_sub[i_p].astype(np.float32) - probe_sub[i_p - 1].astype(np.float32)
+            corr_s = raw_s - np.median(raw_s, axis=1, keepdims=True)
+            step_frac[i_p] = float(np.mean(np.abs(corr_s) > 25.0))
+
+        med_s = float(np.median(step_frac[1:])) if len(probe_sub) > 1 else 0.0
+        thr_s = max(med_s * 3.5, med_s + 0.025, 0.035)
+        stable = step_frac <= thr_s
+        stable[0] = True
+
+        runs = []
+        r_i = 0
+        while r_i < len(probe_sub):
+            if stable[r_i]:
+                r_j = r_i
+                while r_j < len(probe_sub) and stable[r_j]:
+                    r_j += 1
+                runs.append((r_i, r_j - 1))
+                r_i = r_j
+            else:
+                r_i += 1
+
+        seg_start = 0
+        seg_end = n_span - 1
+        has_pre_tap = False
+        has_post_disturb = False
+        if runs:
+            best_a, best_b = max(runs, key=lambda r: r[1] - r[0])
+            ref_sub = probe_sub[best_a:best_b + 1]
+            bg_ref = np.partition(ref_sub, len(ref_sub) // 2, axis=0)[len(ref_sub) // 2].astype(np.float32)
+
+            bg_frac = np.empty(len(probe_sub), dtype=np.float32)
+            for k_p, fp in enumerate(probe_sub):
+                raw_b = bg_ref - fp.astype(np.float32)
+                corr_b = raw_b - np.median(raw_b, axis=1, keepdims=True)
+                bg_frac[k_p] = float(np.mean(np.abs(corr_b) > 25.0))
+
+            med_bg = float(np.median(bg_frac[best_a:best_b + 1]))
+            thr_bg = max(med_bg * 3.5, med_bg + 0.025, 0.035)
+            match = bg_frac <= thr_bg
+            while best_a > 0 and match[best_a - 1]:
+                best_a -= 1
+            while best_a < best_b and not match[best_a]:
+                best_a += 1
+            while best_b < len(probe_sub) - 1 and match[best_b + 1]:
+                best_b += 1
+
+            has_pre_tap = best_a > max(1, int(0.03 * len(probe_sub)))
+            has_post_disturb = best_b < (len(probe_sub) - 1 - max(2, int(0.04 * len(probe_sub))))
+            if has_pre_tap:
+                best_a = min(best_b, best_a + 1)
+                seg_start = int(probe_idx[best_a])
+            if has_post_disturb:
+                seg_end = int(probe_idx[best_b])
+
+        steady_stack = sub_stack[seg_start:max(seg_start + 2, seg_end + 1)]
+
+        # 2. Sample up to 80 frames strictly inside the steady experiment segment for exact median bg
+        n_st = steady_stack.shape[0]
+        n_samp = min(80, n_st)
+        idx = np.linspace(0, n_st - 1, n_samp, dtype=int)
+        sub = steady_stack[idx]
+        bg = np.partition(sub, len(idx) // 2, axis=0)[len(idx) // 2].astype(np.float32)
+
+        # 3. Per-frame horizontal flicker removal (50/60Hz rolling-shutter banding) + residual shake rejection
+        diffs_norm = []
+        change_fracs = np.empty(len(sub), dtype=np.float32)
+        for i_f, f in enumerate(sub):
+            raw = bg - f.astype(np.float32)
+            corr = raw - np.median(raw, axis=1, keepdims=True)
+            diffs_norm.append(corr)
+            change_fracs[i_f] = float(np.mean(np.abs(corr) > 22.0))
+
+        med_frac = float(np.median(change_fracs))
+        steady_thresh = max(med_frac * 2.5, med_frac + 0.015, 0.025)
+        steady_idx = np.where(change_fracs <= steady_thresh)[0]
+        if len(steady_idx) < max(8, len(sub) // 4):
+            steady_idx = np.argsort(change_fracs)[:max(8, int(len(sub) * 0.6))]
+
+        # 3. Robust fly-scale high-pass dark-object motion map across steady frames
+        box_sz = max(13, int(round(min(H, W) / 38.0))) | 1
+        hp_stack = np.empty((len(steady_idx), H, W), dtype=np.float32)
+        for k_i, si in enumerate(steady_idx):
+            pos = np.clip(diffs_norm[int(si)], 0.0, 255.0)
+            hp_stack[k_i] = np.clip(pos - uniform_filter(pos, size=box_sz), 0.0, 255.0)
+
+        k_rob = min(3, max(1, len(steady_idx) // 20))
+        hp_rob = np.partition(hp_stack, -k_rob, axis=0)[-k_rob]
+
+        noise_floor = float(np.percentile(hp_rob, 75))
+        peak_val = float(np.percentile(hp_rob, 99.7))
+        if peak_val - noise_floor < 6.0:
+            raise RuntimeError("No moving flies detected in the selected clip range.")
+        thr = max(12.0, noise_floor + 0.24 * (peak_val - noise_floor))
+        motion_mask = binary_opening(hp_rob > thr, structure=np.ones((3, 3), dtype=bool))
+        if int(motion_mask.sum()) < 20:
+            motion_mask = hp_rob > max(10.0, noise_floor + 0.20 * (peak_val - noise_floor))
+
+        # 4. Vertical climbing band [y0, y1] (merges upper+lower halves across middle coupler rack in double-vial setups!)
+        y_prof = uniform_filter1d(motion_mask.sum(axis=1).astype(np.float32), size=max(7, H // 45))
+        if float(y_prof.max()) <= 0:
+            raise RuntimeError("No moving flies detected in the selected clip range.")
+        y_active = np.where(y_prof > max(1.5, float(y_prof.max()) * 0.07))[0]
+        if len(y_active) < 10:
+            raise RuntimeError("Moving region too small to identify vials.")
+        y_splits = np.where(np.diff(y_active) > max(18, H // 20))[0] + 1
+        y_runs = np.split(y_active, y_splits)
+        run_energies = [float(y_prof[r].sum()) for r in y_runs]
+        best_r_idx = int(np.argmax(run_energies))
+        max_e = run_energies[best_r_idx]
+        sig_runs = [y_runs[best_r_idx]]
+        for idx_r, (r, e) in enumerate(zip(y_runs, run_energies)):
+            if idx_r == best_r_idx:
+                continue
+            if e >= max_e * 0.12:
+                gap_v = min(
+                    abs(int(r[0]) - int(y_runs[best_r_idx][-1])),
+                    abs(int(y_runs[best_r_idx][0]) - int(r[-1])),
+                )
+                if gap_v <= int(H * 0.22):
+                    sig_runs.append(r)
+
+        is_double_vial = len(sig_runs) >= 2
+        upper_run_y = (int(min(r[0] for r in sig_runs)), int(min(r[-1] for r in sig_runs))) if is_double_vial else None
+        y0 = max(0, int(min(r[0] for r in sig_runs)) - 6)
+        y1 = min(H - 1, int(max(r[-1] for r in sig_runs)) + 6)
+        roi_h = max(1, y1 - y0)
+
+        x_raw = motion_mask[y0:y1, :].sum(axis=0).astype(np.float32)
+        x_prof = uniform_filter1d(x_raw, size=max(5, W // 120))
+        x_active = np.where(x_prof > max(0.8, float(x_prof.max()) * 0.04))[0]
+        if len(x_active) < 10:
+            raise RuntimeError("Could not separate vial columns from motion profile.")
+        x0_act, x1_act = int(x_active[0]), int(x_active[-1])
+        span_w = max(1, x1_act - x0_act)
+
+        # 5. Full-height consistent vertical glass-wall profile on clean median background bg[y0:y1, :]
+        #    Geometric mean of top-half & bottom-half suppresses half-height hands/clutter while preserving glass walls.
+        s_lo = max(0, x0_act - 20)
+        s_hi = min(W, x1_act + 20)
+
+        def _band_wall(sub_band):
+            if cv2 is not None:
+                gx_h = np.abs(cv2.Sobel(sub_band, cv2.CV_32F, 1, 0, ksize=3))
+            else:
+                gx_h = np.abs(np.diff(sub_band, axis=1, prepend=sub_band[:, :1]))
+            ex = np.mean(gx_h, axis=0)
+            bs = uniform_filter1d(sub_band, size=max(15, W // 36), axis=1)
+            dx = np.mean(np.clip(bs - sub_band, 0.0, 255.0), axis=0)
+            en = ex / (float(np.percentile(ex[s_lo:s_hi], 95)) + 1e-6)
+            dn = dx / (float(np.percentile(dx[s_lo:s_hi], 95)) + 1e-6)
+            return uniform_filter1d(np.clip(en + 0.7 * dn, 0.0, None), size=3)
+
+        ym = (y0 + y1) // 2
+        wall_top = _band_wall(bg[y0:max(y0 + 10, ym), :])
+        wall_bot = _band_wall(bg[min(y1 - 10, ym):y1, :])
+        wall_full = _band_wall(bg[y0:y1, :])
+        wall_geo = np.sqrt(np.clip(wall_top * wall_bot, 0.0, None))
+        wall = 0.35 * wall_full + 0.65 * wall_geo
+
+        v_w_cm = max(0.5, float(vial_width_cm))
+        # Height-agnostic width bounds: supports both standard single vials and stacked 2x double-vials
+        min_vial_w = max(24, int(round(min(roi_h / 9.5, W / 24.0))))
+        max_vial_w = min(W // 2, max(min_vial_w * 2, int(round(roi_h / 1.4))))
+
+        # 6A. Periodic glass-wall comb matching (ideal for tightly-packed multi-vial racks)
+        boxes = []
+        if span_w >= min_vial_w * 2.2:
+            roi_w_sig = wall[s_lo:s_hi] - float(np.mean(wall[s_lo:s_hi]))
+            ac = np.correlate(roi_w_sig, roi_w_sig, mode='full')[len(roi_w_sig) - 1:]
+            ac = ac / (float(ac[0]) + 1e-9)
+            lag_lo = min_vial_w
+            lag_hi = min(len(ac) - 1, int(round(max_vial_w * 1.65)))
+            if lag_hi > lag_lo + 8:
+                ac_pks, _ = find_peaks(ac[lag_lo:lag_hi], distance=max(10, lag_lo // 3), prominence=0.05)
+                ac_pks = ac_pks + lag_lo
+                if len(ac_pks) > 0:
+                    best_pitch = int(ac_pks[np.argmax(ac[ac_pks])])
+                    best_ac = float(ac[best_pitch])
+                    # Prefer fundamental pitch over 2x harmonic if a strong half-lag peak exists
+                    half_cands = [int(p) for p in ac_pks if abs(p - best_pitch * 0.5) <= max(6, best_pitch * 0.12)]
+                    if half_cands:
+                        hc = max(half_cands, key=lambda p: float(ac[p]))
+                        if float(ac[hc]) >= best_ac * 0.72:
+                            best_pitch = hc
+                            best_ac = float(ac[hc])
+                    if best_ac >= 0.29 and (span_w / best_pitch) >= 1.7:
+                        w_lo = max(min_vial_w, int(round(best_pitch * 0.64)))
+                        w_hi = min(best_pitch - 2, max_vial_w)
+                        w_cumsum = np.concatenate([[0.0], np.cumsum(wall)])
+                        wg_cumsum = np.concatenate([[0.0], np.cumsum(wall_geo)])
+
+                        def _cs_mean(cs, a, b):
+                            a = max(0, min(W - 1, a))
+                            b = max(a + 1, min(W, b))
+                            return float(cs[b] - cs[a]) / (b - a)
+
+                        best_tot = -1e9
+                        best_cfg = None
+                        step_w = max(1, (w_hi - w_lo) // 24)
+                        for w_try in range(w_lo, w_hi + 1, step_w):
+                            for ph in range(0, best_pitch, 2):
+                                k_min = int(np.floor((x0_act - ph - best_pitch * 0.25) / best_pitch))
+                                k_max = int(np.ceil((x1_act - ph - w_try + best_pitch * 0.25) / best_pitch))
+                                xs_l = [ph + k * best_pitch for k in range(k_min, k_max + 1)]
+                                xs_l = [xl for xl in xs_l if xl >= 0 and xl + w_try < W]
+                                if len(xs_l) < 2:
+                                    continue
+                                tot = 0.0
+                                n_pos = 0
+                                for xl in xs_l:
+                                    xr = xl + w_try
+                                    wl_v = _cs_mean(w_cumsum, xl - 2, xl + 3)
+                                    wr_v = _cs_mean(w_cumsum, xr - 2, xr + 3)
+                                    interior = _cs_mean(w_cumsum, xl + max(5, w_try // 6), xr - max(5, w_try // 6))
+                                    s = 0.5 * (wl_v + wr_v) - 0.85 * interior + 0.08 * (w_try / best_pitch)
+                                    if min(wl_v, wr_v) > 0.25 and s > 0.22:
+                                        tot += s
+                                        n_pos += 1
+                                if n_pos >= 2 and tot > best_tot:
+                                    best_tot = tot
+                                    best_cfg = (w_try, ph, xs_l)
+
+                        if best_cfg is not None:
+                            w_opt, _ph_opt, xs_l = best_cfg
+                            cands = []
+                            rim_pad = max(2, min(4, int(round((best_pitch - w_opt) * 0.18))))
+                            for xl in xs_l:
+                                xr = xl + w_opt
+                                l0, l1 = max(0, xl - 6), min(W, xl + 5)
+                                r0, r1 = max(0, xr - 4), min(W, xr + 7)
+                                xl_s = l0 + int(np.argmax(wall[l0:l1])) if l1 > l0 else xl
+                                xr_s = r0 + int(np.argmax(wall[r0:r1])) if r1 > r0 else xr
+                                if xr_s - xl_s < min_vial_w * 0.8:
+                                    xl_s, xr_s = xl, xr
+                                # Require BOTH left and right full-height glass walls (rejects hands & backdrop edges!)
+                                wl_g = _cs_mean(wg_cumsum, xl_s - 2, xl_s + 3)
+                                wr_g = _cs_mean(wg_cumsum, xr_s - 2, xr_s + 3)
+                                in_g = _cs_mean(wg_cumsum, xl_s + max(5, w_opt // 6), xr_s - max(5, w_opt // 6))
+                                both_wall = min(wl_g, wr_g) - 0.50 * in_g
+                                xl_p = max(0, xl_s - rim_pad)
+                                xr_p = min(W - 1, xr_s + rim_pad)
+                                act = float(motion_mask[y0:y1, xl_p:xr_p].sum())
+                                up_act = (
+                                    float(motion_mask[upper_run_y[0]:upper_run_y[1], xl_p:xr_p].sum())
+                                    if upper_run_y else act
+                                )
+                                cands.append((int(xl_p), int(xr_p), both_wall, act, up_act))
+
+                            top_g = sorted([c[2] for c in cands], reverse=True)
+                            ref_g = float(np.median(top_g[:max(2, len(top_g) // 2)])) if top_g else 0.0
+                            max_act = max(c[3] for c in cands) if cands else 0.0
+                            max_up = max(c[4] for c in cands) if cands else 0.0
+                            geo_thr = max(0.12, ref_g * 0.20)
+                            act_thr = max(12.0, max_act * 0.05)
+                            up_thr = max(8.0, max_up * 0.04) if is_double_vial else 0.0
+                            kept = [
+                                (a, b) for a, b, bw_sc, act, uact in cands
+                                if bw_sc >= geo_thr and act >= act_thr and uact >= up_thr
+                            ]
+                            if len(kept) >= 2:
+                                boxes = kept
+
+        # 6B. Fallback: Motion-segment + glass-wall/valley splitting + wall snapping
+        if not boxes:
+            sm_w = max(11, int(round(W * 0.012)), int(round(min_vial_w * 0.25)))
+            smooth_x = uniform_filter1d(x_raw, size=sm_w)
+            thr_x = max(1.0, float(smooth_x.max()) * 0.07)
+            active = smooth_x > thr_x
+            padded = np.concatenate([[False], active, [False]])
+            starts = np.where(padded[1:] & ~padded[:-1])[0]
+            ends = np.where(~padded[1:] & padded[:-1])[0]
+            segs = [(int(s), int(e)) for s, e in zip(starts, ends) if (e - s) >= max(10, min_vial_w // 2)]
+
+            gap_merge = max(12, int(round(W * 0.014)), min_vial_w // 4)
+            merged = []
+            for s, e in segs:
+                if merged and (s - merged[-1][1]) < gap_merge:
+                    merged[-1] = (merged[-1][0], e)
+                else:
+                    merged.append((s, e))
+
+            split_segs = []
+            if len(merged) >= 2:
+                exp_mid = float(np.median([e - s for s, e in merged]))
+            else:
+                exp_mid = max(float(min_vial_w) * 1.3, roi_h / 3.5)
+            for s, e in merged:
+                sw = e - s
+                if sw > exp_mid * 1.55:
+                    sub_m = smooth_x[s:e]
+                    sub_w = wall[s:e]
+                    m_norm = sub_m / (float(sub_m.max()) + 1e-6)
+                    w_norm = sub_w / (float(np.percentile(sub_w, 95)) + 1e-6)
+                    split_sig = w_norm - 0.8 * m_norm
+                    cuts, _ = find_peaks(
+                        split_sig,
+                        distance=max(16, int(round(min_vial_w * 0.85))),
+                        prominence=0.25,
+                    )
+                    cuts = [c for c in cuts if c > min_vial_w * 0.6 and (sw - c) > min_vial_w * 0.6]
+                    pts = [s] + [s + int(c) for c in cuts] + [e]
+                    for a, b in zip(pts[:-1], pts[1:]):
+                        if (b - a) >= max(12, min_vial_w * 0.5):
+                            split_segs.append((a, b))
+                else:
+                    split_segs.append((s, e))
+
+            for s, e in split_segs:
+                pad_search = max(14, int(round((e - s) * 0.30)))
+                l0, l1 = max(0, s - pad_search), min(W, s + max(8, (e - s) // 4))
+                r0, r1 = max(0, e - max(8, (e - s) // 4)), min(W, e + pad_search)
+                xl = l0 + int(np.argmax(wall[l0:l1])) if l1 > l0 else s
+                xr = r0 + int(np.argmax(wall[r0:r1])) if r1 > r0 else e
+                if xr > xl + 10:
+                    boxes.append((int(xl), int(xr)))
+
+            if len(boxes) > 1:
+                ws0 = [xr - xl for xl, xr in boxes]
+                med_w0 = float(np.median(ws0))
+                acts0 = [float(motion_mask[y0:y1, xl:xr].sum()) for xl, xr in boxes]
+                med_act0 = float(np.median(acts0)) if acts0 else 0.0
+                filtered = [
+                    b for b, bw, a in zip(boxes, ws0, acts0)
+                    if bw >= max(14, med_w0 * 0.45) and a >= med_act0 * 0.08
+                ]
+                if filtered:
+                    boxes = filtered
+
+        if not boxes:
+            raise RuntimeError("Could not separate vial columns from motion profile.")
+
+        boxes.sort(key=lambda b: b[0])
+        for i in range(len(boxes) - 1):
+            if boxes[i][1] >= boxes[i + 1][0]:
+                mid = (boxes[i][1] + boxes[i + 1][0]) // 2
+                boxes[i] = (boxes[i][0], mid)
+                boxes[i + 1] = (mid + 1, boxes[i + 1][1])
+
+        widths = [b - a for a, b in boxes]
+        med_w = float(np.median(widths)) if widths else 1.0
+        px_per_cm = round(med_w / v_w_cm, 2)
+
+        # Build clean enclosing ROI with small safe padding around outermost detected vials
+        margin_x = max(6, int(round(med_w * 0.08)))
+        roi_x0 = max(0, min(a for a, _ in boxes) - margin_x)
+        roi_x1 = min(W, max(b for _, b in boxes) + margin_x)
+        roi_w = max(10, roi_x1 - roi_x0)
+        roi_h = max(10, y1 - y0)
+
+        # 7. Pass-2 exact start/end refinement INSIDE the vial ROI only!
+        #    Hands pulling away or entering at the left/right edges outside the vials are ignored;
+        #    we start at the exact first frame where the vials themselves have landed and stopped moving.
+        if has_pre_tap or has_post_disturb:
+            bg_roi = bg[y0:y1, roi_x0:roi_x1]
+            core_roi_sub = sub[:, y0:y1, roi_x0:roi_x1]
+            core_fracs = np.empty(len(core_roi_sub), dtype=np.float32)
+            for ci, cf in enumerate(core_roi_sub):
+                raw_c = bg_roi - cf.astype(np.float32)
+                corr_c = raw_c - np.median(raw_c, axis=1, keepdims=True)
+                core_fracs[ci] = float(np.mean(np.abs(corr_c) > 25.0))
+            med_roi = float(np.median(core_fracs))
+            p95_roi = float(np.percentile(core_fracs, 95))
+            thr_roi = max(p95_roi * 1.8, med_roi * 3.0, med_roi + 0.035, 0.055)
+
+            if cv2 is not None:
+                gx_ref = np.abs(cv2.Sobel(bg_roi, cv2.CV_32F, 1, 0, ksize=3)).mean(axis=0)
+            else:
+                gx_ref = np.abs(np.diff(bg_roi, axis=1, prepend=bg_roi[:, :1])).mean(axis=0)
+            gx_ref_n = gx_ref - float(gx_ref.mean())
+            gx_ref_norm = float(np.linalg.norm(gx_ref_n)) + 1e-6
+
+            def _roi_frame_steady(local_fi):
+                roi_f = sub_stack[local_fi, y0:y1, roi_x0:roi_x1].astype(np.float32)
+                raw_r = bg_roi - roi_f
+                corr_r = raw_r - np.median(raw_r, axis=1, keepdims=True)
+                if float(np.mean(np.abs(corr_r) > 25.0)) > thr_roi:
+                    return False
+                if cv2 is not None:
+                    gx_f = np.abs(cv2.Sobel(roi_f, cv2.CV_32F, 1, 0, ksize=3)).mean(axis=0)
+                else:
+                    gx_f = np.abs(np.diff(roi_f, axis=1, prepend=roi_f[:, :1])).mean(axis=0)
+                gx_fn = gx_f - float(gx_f.mean())
+                edge_corr = float(np.dot(gx_ref_n, gx_fn) / (gx_ref_norm * (float(np.linalg.norm(gx_fn)) + 1e-6)))
+                return edge_corr >= 0.72
+
+            # Walk backward to the exact frame where vials landed & became stationary
+            ref_s = seg_start
+            while ref_s > 0 and _roi_frame_steady(ref_s - 1):
+                ref_s -= 1
+            if ref_s > 0:
+                ref_s = min(seg_start, ref_s + 2)  # tiny 2-frame (~66ms) anti-rebound buffer
+
+            # Walk forward while vials remain stationary and unobstructed
+            ref_e = seg_end
+            while ref_e < n_span - 1 and _roi_frame_steady(ref_e + 1):
+                ref_e += 1
+
+            seg_start = ref_s
+            seg_end = ref_e
+            has_pre_tap = seg_start > 2
+            has_post_disturb = seg_end < (n_span - 3)
+
+        vial_boxes_rel = [[int(a - roi_x0), int(b - roi_x0)] for a, b in boxes]
+        return {
+            'vials': len(boxes),
+            'x': int(roi_x0),
+            'y': int(y0),
+            'w': int(roi_w),
+            'h': int(roi_h),
+            'vial_boxes_abs': [(int(a), int(b)) for a, b in boxes],
+            'vial_boxes_rel': vial_boxes_rel,
+            'median_vial_w_px': round(med_w, 1),
+            'pixel_to_cm': px_per_cm,
+            'visible_height_cm': round(roi_h / px_per_cm, 2) if px_per_cm > 0 else 0.0,
+            'experiment_start_frame': int(c0 + seg_start),
+            'experiment_end_frame': int(min(n_total, c0 + seg_end + 1)),
+            'has_pre_tap': bool(has_pre_tap),
+            'has_post_disturb': bool(has_post_disturb),
+        }
 
     def crop_and_grayscale(self, video_array,
                            x=0, x_max=None,
@@ -1075,9 +1533,33 @@ class detector(object):
             return crop
 
     def bin_vials(self, df, vials, percentage=1, top=False, bin_lines=None):
-        '''Bin spots into vials along the x-axis.'''
+        '''Bin spots into vials along the x-axis.
+
+        If exact per-vial boxes (self.vial_boxes) were detected via auto_detect_vials,
+        assigns each spot strictly to its corresponding vial box (handling uneven spacing
+        and empty slots cleanly). Otherwise falls back to equal-width binning.
+        '''
         if self.debug:
             print('detector.bin_vials')
+
+        # Exact per-vial box assignment when available and matching current vial count
+        custom_boxes = getattr(self, 'vial_boxes', None)
+        if (bin_lines is None and isinstance(custom_boxes, (list, tuple))
+                and len(custom_boxes) == int(vials) and int(vials) >= 1):
+            boxes = sorted([(float(b[0]), float(b[1])) for b in custom_boxes], key=lambda t: t[0])
+            xs = df['x'].to_numpy(dtype=np.float64)
+            assigned = np.zeros(len(xs), dtype=int)
+            tol = 4.0
+            for idx_v, (xl, xr) in enumerate(boxes, start=1):
+                in_box = (xs >= xl - tol) & (xs <= xr + tol) & (assigned == 0)
+                assigned[in_box] = idx_v
+
+            # Visual divider lines: outer left edge, midpoints between adjacent vials, outer right edge
+            lines = [boxes[0][0]]
+            for i in range(len(boxes) - 1):
+                lines.append(0.5 * (boxes[i][1] + boxes[i + 1][0]))
+            lines.append(boxes[-1][1])
+            return np.asarray(lines, dtype=np.float64), pd.Series(assigned, index=df.index, dtype=int)
 
         if vials == 1:
             if bin_lines is None:

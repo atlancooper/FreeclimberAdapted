@@ -2,7 +2,7 @@
 
 > **Adapted by Zhenyu** from the original [adamspierer/FreeClimber](https://github.com/adamspierer/FreeClimber) (Spierer et al., *Journal of Experimental Biology*, 2020).
 >
-> Automated, high-speed climbing velocity analyzer for *Drosophila* negative geotaxis (RING) assays — now packaged as a **zero-setup Windows `.exe`** with a crisp 1080p HiDPI minimalist interface, visual drag-to-trim timeline, bilingual **English / 中文** live switching, per-vial velocity dashboard, tracking video exports, and 5×–10× faster processing.
+> Automated, high-speed climbing velocity analyzer for *Drosophila* negative geotaxis (RING) assays — now packaged as a **zero-setup Windows / macOS / Linux standalone app** with **one-click auto vial detection & scale calibration**, 8-handle interactive ROI editing, crisp 1080p HiDPI minimalist UI, visual drag-to-trim timeline, bilingual **English / 中文** live switching, `Mean ± SD` + per-vial velocity dashboard, tracking video exports, and 5×–10× faster processing.
 
 [English](#overview) | [中文详细使用教程](中文使用教程.md) | [Original Tutorial](TUTORIAL.md)
 
@@ -23,9 +23,17 @@
 
 ---
 
-## What's New in This Adapted Edition (`v0.6.1`)
+## What's New in This Adapted Edition (`v0.7.0`)
 
-- **Zero-Setup Windows Executable**: Download from **Releases**, unzip, and double-click `FreeClimber.exe` — no Conda, Python, or external FFmpeg installation required, with an instant minimalist loading splash screen.
+- **✨ Auto-Detect Vials & Automatic Scale Calibration (`v0.7.0`)**:
+  - **One-Click `✨ Auto-Detect Vials` & `⚡ Auto-Detect & Run`**: Automatically counts active vials, frames each vial individually (`V1, V2, ...`), calibrates **`px/cm`** from editable vial outer width (default `2.5 cm` — works for **both single vials and stacked 2× double-vials**), and outputs speeds directly in `cm/s`.
+  - **Anti-Flicker, Hand-Proof & Auto Landing-Frame Jump**: Cancels 50/60 Hz rolling-shutter banding, bridges middle coupler racks on stacked double-vials, ignores hands outside the vials, and automatically jumps the preview & trim range to the exact moment the vials settle and climbing begins.
+  - **Exact Per-Vial Binning**: Accurately assigns spots to each detected vial box even with empty rack slots or non-uniform gaps.
+- **🎯 Modern 8-Handle Interactive ROI & Streamlined Controls (`v0.7.0`)**:
+  - Drag any of the 8 corner/edge handles on the red ROI box to resize smoothly, drag inside to move without accidental jumps, and adjust **`Number of vials`** directly inside the **Region of Interest** card with live dashed divider guides.
+- **📊 `Mean ± SD` + `Pooled` Velocity Dashboard (`v0.7.0`)**:
+  - Displays the true arithmetic **`Mean ± SD`** across all individual vials alongside original FreeClimber's **`Pooled`** single-window regression (and includes `Mean_of_Vials` / `SD_of_Vials` in **Copy Speeds**).
+- **Zero-Setup Cross-Platform Executables**: Download from **Releases** for Windows (`.exe`), macOS Apple Silicon (`.app`), or Linux — no Conda, Python, or external FFmpeg installation required, with an instant minimalist loading splash screen.
 - **5×–10× Performance Optimization**:
   - OpenCV direct grayscale video decoding (~6.7× faster, ~67% less RAM).
   - Exact `uint8` `np.partition` median background subtraction + removed duplicate grayscale pass (~18× faster `step_1`).
@@ -50,7 +58,7 @@
 
 Tested on `example/w1118_m_2_1.mp4` (145 frames, 1280×960) with `example/example.cfg`:
 
-| Stage | Original Upstream (`v0.4.0`, Adam Spierer) | This Adapted Edition (`v0.6.1`, Zhenyu) | Speedup |
+| Stage | Original Upstream (`v0.4.0`, Adam Spierer) | This Adapted Edition (`v0.7.0`, Zhenyu) | Speedup |
 | --- | ---: | ---: | ---: |
 | Video decoding (`video_to_array`) | 2.92 s | **0.44 s** | **6.7×** |
 | Crop + grayscale + median background (`step_1`) | 5.59 s | **0.31 s** | **18.3×** |
@@ -72,7 +80,7 @@ Tested on `example/w1118_m_2_1.mp4` (145 frames, 1280×960) with `example/exampl
 
 > **First-launch security note (unsigned open-source binaries):**
 > - **Windows ("Windows protected your PC" / SmartScreen)**: Click **More info** → **Run anyway** (only needed once), or right-click the downloaded `.zip` → **Properties** → check **Unblock** before extracting.
-> - **macOS ("unidentified developer" / Gatekeeper)**: Right-click `FreeClimber.app` → **Open** → **Open** (or allow once under *System Settings → Privacy & Security*), or run `xattr -cr FreeClimber.app` in Terminal.
+> - **macOS ("unidentified developer" or "is damaged and can't be opened" / Gatekeeper)**: Drag `FreeClimber.app` into **Applications**, open **Terminal**, and run `xattr -cr /Applications/FreeClimber.app` once, then double-click to launch normally. *(Apple Silicon M1–M4 build; Intel Macs can run from source via Option 2 below.)*
 
 ### Option 2: Run from Source (Python 3.10–3.12)
 ```bash

@@ -296,16 +296,21 @@ class SpeedSummaryBar(CardPanel):
         self._chip_h = d(54)
         self._on_height_change = on_height_change
 
-        # Row 1: Title + Overall summary pill (left) | Action buttons (right)
+        # Row 1: Title + Mean ± SD (primary) + Pooled (secondary) | Action buttons (right)
         top_row = wx.BoxSizer(wx.HORIZONTAL)
         self.lbl_title = wx.StaticText(self, label='')
         self.lbl_title.SetFont(Theme.font(8.8, bold=True))
         self.lbl_title.SetForegroundColour(Theme.TEXT)
         self.lbl_title.SetBackgroundColour(Theme.SURFACE)
 
+        self.lbl_mean = wx.StaticText(self, label='')
+        self.lbl_mean.SetFont(Theme.font(8.5, bold=True))
+        self.lbl_mean.SetForegroundColour(Theme.ACCENT)
+        self.lbl_mean.SetBackgroundColour(Theme.SURFACE)
+
         self.lbl_overall = wx.StaticText(self, label='')
-        self.lbl_overall.SetFont(Theme.font(8.3, bold=True))
-        self.lbl_overall.SetForegroundColour(Theme.ACCENT)
+        self.lbl_overall.SetFont(Theme.font(8.0))
+        self.lbl_overall.SetForegroundColour(Theme.TEXT_MUTED)
         self.lbl_overall.SetBackgroundColour(Theme.SURFACE)
 
         self.btn_copy = FlatButton(self, variant='ghost', size=wx.Size(72, 26))
@@ -320,6 +325,7 @@ class SpeedSummaryBar(CardPanel):
             self.btn_export_vids.Bind(wx.EVT_BUTTON, on_export_vids)
 
         top_row.Add(self.lbl_title, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(10))
+        top_row.Add(self.lbl_mean, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(10))
         top_row.Add(self.lbl_overall, 1, wx.ALIGN_CENTER_VERTICAL)
         top_row.Add(self.btn_copy, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(5))
         top_row.Add(self.btn_export_imgs, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(5))
@@ -371,10 +377,26 @@ class SpeedSummaryBar(CardPanel):
         all_item = next((it for it in summary.get('items', []) if it['is_all']), None)
 
         self.lbl_title.SetLabelText(tr_fn('res_speeds_title', n=len(vial_items)))
+
+        # Arithmetic Mean ± SD across individual vials
+        slopes = [float(it['slope']) for it in vial_items if math.isfinite(float(it['slope']))]
+        if len(slopes) >= 2:
+            mean_v = sum(slopes) / len(slopes)
+            var_v = sum((x - mean_v) ** 2 for x in slopes) / (len(slopes) - 1)
+            sd_v = math.sqrt(max(0.0, var_v))
+            self.lbl_mean.SetLabelText(tr_fn('res_mean_badge', m=mean_v, sd=sd_v, u=unit))
+            self.lbl_mean.SetToolTip(tr_fn('tip_mean_badge'))
+        elif len(slopes) == 1:
+            self.lbl_mean.SetLabelText(tr_fn('res_mean_single_badge', m=slopes[0], u=unit))
+            self.lbl_mean.SetToolTip(tr_fn('tip_mean_badge'))
+        else:
+            self.lbl_mean.SetLabelText('')
+
         if all_item is not None:
             self.lbl_overall.SetLabelText(
                 tr_fn('res_overall_badge', v=all_item['slope'], u=unit, r=all_item['r_value'])
             )
+            self.lbl_overall.SetToolTip(tr_fn('tip_overall_badge'))
         else:
             self.lbl_overall.SetLabelText('')
 

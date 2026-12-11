@@ -101,7 +101,7 @@ if sys.platform == 'darwin':
         bundle_identifier='com.atlancooper.freeclimber',
         info_plist={
             'CFBundleDisplayName': 'FreeClimber',
-            'CFBundleShortVersionString': '0.6.1',
+            'CFBundleShortVersionString': '0.7.0',
             'NSHighResolutionCapable': True,
         },
     )
