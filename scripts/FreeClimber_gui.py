@@ -36,13 +36,16 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, 'w', encoding='utf-8')
 
-## Persist Matplotlib font cache in %LOCALAPPDATA%\FreeClimber so frozen .exe starts fast
+## Persist Matplotlib font cache so frozen apps start fast on Windows / macOS / Linux
 if getattr(sys, 'frozen', False):
     try:
-        _mpl_cache = os.path.join(
-            os.environ.get('LOCALAPPDATA', os.path.expanduser('~')),
-            'FreeClimber', 'mplconfig',
-        )
+        if sys.platform == 'win32':
+            _base_cache = os.environ.get('LOCALAPPDATA', os.path.expanduser('~'))
+        elif sys.platform == 'darwin':
+            _base_cache = os.path.join(os.path.expanduser('~'), 'Library', 'Caches')
+        else:
+            _base_cache = os.environ.get('XDG_CACHE_HOME', os.path.join(os.path.expanduser('~'), '.cache'))
+        _mpl_cache = os.path.join(_base_cache, 'FreeClimber', 'mplconfig')
         os.makedirs(_mpl_cache, exist_ok=True)
         os.environ['MPLCONFIGDIR'] = _mpl_cache
     except Exception:
@@ -81,7 +84,11 @@ def _load_heavy_modules(progress_cb=None):
         progress_cb(0.32, 'splash_mpl')
     import matplotlib as _mpl
     _mpl.use('WXAgg')
-    _mpl.rcParams['font.sans-serif'] = ['Microsoft YaHei', 'Segoe UI', 'SimHei', 'DejaVu Sans']
+    _mpl.rcParams['font.sans-serif'] = [
+        'Microsoft YaHei', 'PingFang SC', 'Hiragino Sans GB',
+        'Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'SimHei',
+        'Segoe UI', 'DejaVu Sans',
+    ]
     _mpl.rcParams['axes.unicode_minus'] = False
     _mpl.rcParams['figure.facecolor'] = '#FFFFFF'
     from matplotlib.backends.backend_wxagg import FigureCanvasWxAgg as _FigureCanvas

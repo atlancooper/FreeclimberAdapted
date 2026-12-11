@@ -3,10 +3,16 @@
 
 import json
 import os
+import sys
 
 
 def _settings_path():
-    base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+    if sys.platform == 'win32':
+        base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+    elif sys.platform == 'darwin':
+        base = os.path.join(os.path.expanduser('~'), 'Library', 'Application Support')
+    else:
+        base = os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.path.expanduser('~'), '.config')
     cfg_dir = os.path.join(base, 'FreeClimber')
     os.makedirs(cfg_dir, exist_ok=True)
     return os.path.join(cfg_dir, 'settings.json')

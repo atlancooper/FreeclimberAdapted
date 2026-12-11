@@ -50,7 +50,7 @@
 
 Tested on `example/w1118_m_2_1.mp4` (145 frames, 1280×960) with `example/example.cfg`:
 
-| Stage | Original (`v0.4.0`) | Adapted (`v0.6.1`) | Speedup |
+| Stage | Original Upstream (`v0.4.0`, Adam Spierer) | This Adapted Edition (`v0.6.1`, Zhenyu) | Speedup |
 | --- | ---: | ---: | ---: |
 | Video decoding (`video_to_array`) | 2.92 s | **0.44 s** | **6.7×** |
 | Crop + grayscale + median background (`step_1`) | 5.59 s | **0.31 s** | **18.3×** |
@@ -63,10 +63,12 @@ Tested on `example/w1118_m_2_1.mp4` (145 frames, 1280×960) with `example/exampl
 
 ## Quick Start
 
-### Option 1: Standalone Windows App (Recommended)
-1. Go to the [**Releases**](https://github.com/atlancooper/FreeclimberAdapted/releases) page and download `FreeClimber-v0.6.1-Windows-x64.zip`.
-2. Extract the archive anywhere on your PC.
-3. Double-click **`FreeClimber.exe`** (a full Chinese guide `中文使用教程.md` is included inside the folder).
+### Option 1: Standalone App — Windows / macOS / Linux (Recommended)
+1. Go to the [**Releases**](https://github.com/atlancooper/FreeclimberAdapted/releases) page and download the package for your OS:
+   - **Windows**: `FreeClimber-Windows-x64.zip` → unzip & double-click **`FreeClimber.exe`**
+   - **macOS (Apple Silicon)**: `FreeClimber-macOS-arm64.zip` → unzip & open **`FreeClimber.app`** *(first launch: right-click → Open if macOS Gatekeeper prompts for unsigned app)*
+   - **Linux (x64)**: `FreeClimber-Linux-x64.tar.gz` → extract & run **`./FreeClimber/FreeClimber`**
+2. No Python, Conda, or FFmpeg installation required. A full Chinese guide (`中文使用教程.md`) is included inside each package.
 
 ### Option 2: Run from Source (Python 3.10–3.12)
 ```bash

@@ -1,7 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec file for FreeClimber standalone Windows GUI application."""
+"""Cross-platform PyInstaller spec file for FreeClimber (Windows / macOS / Linux)."""
 
 import os
+import sys
 
 ROOT_DIR = os.path.abspath(SPECPATH)
 SCRIPTS_DIR = os.path.join(ROOT_DIR, 'scripts')
@@ -73,7 +74,7 @@ exe = EXE(
     strip=False,
     upx=False,
     console=False,
-    manifest=os.path.join(ROOT_DIR, 'FreeClimber.manifest'),
+    manifest=os.path.join(ROOT_DIR, 'FreeClimber.manifest') if sys.platform == 'win32' else None,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
@@ -91,3 +92,16 @@ coll = COLLECT(
     upx_exclude=[],
     name='FreeClimber',
 )
+
+if sys.platform == 'darwin':
+    app = BUNDLE(
+        coll,
+        name='FreeClimber.app',
+        icon=None,
+        bundle_identifier='com.atlancooper.freeclimber',
+        info_plist={
+            'CFBundleDisplayName': 'FreeClimber',
+            'CFBundleShortVersionString': '0.6.1',
+            'NSHighResolutionCapable': True,
+        },
+    )
