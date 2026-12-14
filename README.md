@@ -2,7 +2,7 @@
 
 > **Adapted by Zhenyu** from the original [adamspierer/FreeClimber](https://github.com/adamspierer/FreeClimber) (Spierer et al., *Journal of Experimental Biology*, 2020).
 >
-> Automated, high-speed climbing velocity analyzer for *Drosophila* negative geotaxis (RING) assays — now packaged as a **zero-setup Windows / macOS / Linux standalone app** with **one-click auto vial detection & scale calibration**, 8-handle interactive ROI editing, crisp 1080p HiDPI minimalist UI, visual drag-to-trim timeline, bilingual **English / 中文** live switching, `Mean ± SD` + per-vial velocity dashboard, tracking video exports, and 5×–10× faster processing.
+> Automated, high-speed climbing velocity analyzer for *Drosophila* negative geotaxis (RING) assays — now packaged as a **zero-setup Windows / macOS / Linux standalone app** with **one-click auto vial detection & `cm/s` scale calibration**, **smart zero-config batch processing (vertical Excel workbook + per-video check snapshots + stop anytime)**, 8-handle interactive ROI editing, crisp 1080p HiDPI minimalist UI, visual drag-to-trim timeline, bilingual **English / 中文** live switching, `Mean ± SD` + per-vial velocity dashboard, tracking video exports, and 5×–10× faster processing.
 
 [English](#overview) | [中文详细使用教程](中文使用教程.md) | [Original Tutorial](TUTORIAL.md)
 
@@ -18,6 +18,13 @@ One-click **`✨ Auto-Detect Vials`** (or **`⚡ Auto-Detect & Run`**) automatic
 Displays arithmetic **`Mean ± SD`** alongside original **`Pooled`** velocity, individual `cm/s` cards for 10+ vials, live frame-by-frame timeline scrubbing, and one-click HD image / tracking video exports.
 ![Results View](docs/images/preview_results_10vials.png)
 
+### Smart Auto-Batch Processing (Folder or Multi-Video · Prism-Ready Excel · Visual QC Snapshots · Stop Anytime)
+Select an entire folder or pick specific videos, click **`▶ Start Batch`**, and FreeClimber automatically detects vials, calibrates `cm/s`, and creates a timestamped subfolder (`FreeClimber_Batch_YYYYMMDD_HHMMSS/`) containing:
+- **`batch_results.xlsx`** — styled 2-sheet Excel workbook with a **vertical column-per-video Summary sheet** (`Vial_1..Vial_N` right at the top for 1-drag copy into GraphPad Prism / Excel, followed by `Mean`, `SD`, `Pooled`, scale, and frame range) plus a long-format `Per_Vial` detail sheet.
+- **Per-video verification snapshots (`01_<video>_check.png`, ...)** — 2-panel check images (full-frame ROI & green `V1..Vn` boxes + mid-climb tracked flies & velocities) so you can visually verify every single video at a glance.
+- **Stop anytime (incremental saving)** — Excel and check PNGs are written immediately after every completed video, so stopping mid-batch preserves 100% of completed results.
+![Smart Batch Process](docs/images/preview_batch_process.png)
+
 ### Exported Tracking Videos (Original + Overlay / Background-Free Coordinates View)
 | Original Video + Tracking Overlay (`*.tracking_overlay.mp4`) | Dots-Only Coordinates View (`*.dots_only.mp4`) |
 | :---: | :---: |
@@ -25,8 +32,14 @@ Displays arithmetic **`Mean ± SD`** alongside original **`Pooled`** velocity, i
 
 ---
 
-## What's New in This Adapted Edition (`v0.7.0`)
+## What's New in This Adapted Edition (`v0.8.0`)
 
+- **📦 Smart Zero-Config Batch Processing (`v0.8.0`)**:
+  - **Flexible Queue Selection**: Pick an **entire folder** (with optional subfolders & checkboxes) OR **multi-select specific videos** directly — no `.cfg` required (optional fixed `.cfg` mode still supported).
+  - **Auto-Created Output Subfolder (`FreeClimber_Batch_YYYYMMDD_HHMMSS/`)**: Automatically created inside the selected video folder with:
+    - **Prism-Ready Excel Workbook (`batch_results.xlsx`)**: Sheet 1 (`Summary`) uses a **vertical column-per-video layout** with **`Vial_1..Vial_N` right at the top** followed by `Mean`, `SD`, `Pooled`, scale, and frame info; Sheet 2 (`Per_Vial`) provides tidy long-format per-vial metrics.
+    - **Instant Visual QC Snapshots (`01_<video>_check.png`)**: Every video saves a 2-panel verification image (top: full-frame red ROI + green `V1..Vn` boxes at experiment start; bottom: tracked check frame with colored fly circles & per-vial speeds) so you can scan all results in seconds.
+    - **Stop Anytime & Incremental Saving**: Every completed video updates the Excel workbook and writes its check PNG immediately — stopping mid-batch preserves 100% of completed work cleanly.
 - **✨ Auto-Detect Vials & Automatic Scale Calibration (`v0.7.0`)**:
   - **One-Click `✨ Auto-Detect Vials` & `⚡ Auto-Detect & Run`**: Automatically counts active vials, frames each vial individually (`V1, V2, ...`), calibrates **`px/cm`** from editable vial outer width (default `2.5 cm` — works for **both single vials and stacked 2× double-vials**), and outputs speeds directly in `cm/s`.
   - **Anti-Flicker, Hand-Proof & Auto Landing-Frame Jump**: Cancels 50/60 Hz rolling-shutter banding, bridges middle coupler racks on stacked double-vials, ignores hands outside the vials, and automatically jumps the preview & trim range to the exact moment the vials settle and climbing begins.
@@ -60,7 +73,7 @@ Displays arithmetic **`Mean ± SD`** alongside original **`Pooled`** velocity, i
 
 Tested on `example/w1118_m_2_1.mp4` (145 frames, 1280×960) with `example/example.cfg`:
 
-| Stage | Original Upstream (`v0.4.0`, Adam Spierer) | This Adapted Edition (`v0.7.0`, Zhenyu) | Speedup |
+| Stage | Original Upstream (`v0.4.0`, Adam Spierer) | This Adapted Edition (`v0.8.0`, Zhenyu) | Speedup |
 | --- | ---: | ---: | ---: |
 | Video decoding (`video_to_array`) | 2.92 s | **0.44 s** | **6.7×** |
 | Crop + grayscale + median background (`step_1`) | 5.59 s | **0.31 s** | **18.3×** |

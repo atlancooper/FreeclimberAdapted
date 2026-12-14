@@ -7,6 +7,7 @@ matplotlib>=3.8.0
 opencv-python-headless>=4.8.0
 trackpy>=0.6.0
 ffmpeg-python>=0.2.0
+openpyxl>=3.1.0
 
 # Optional: only required if packaging standalone Windows .exe via PyInstaller
 # pyinstaller>=6.0.0

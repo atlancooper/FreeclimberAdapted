@@ -1,4 +1,4 @@
-## FreeClimber v0.7.0 (Windows / macOS / Linux Standalone Desktop Edition)
+## FreeClimber v0.8.0 (Windows / macOS / Linux Standalone Desktop Edition)
 
 *Adapted by Zhenyu from [adamspierer/FreeClimber](https://github.com/adamspierer/FreeClimber).*
 
@@ -19,7 +19,19 @@
 
 ---
 
-### What's New in `v0.7.0`
+### What's New in `v0.8.0`
+- **📦 Smart Zero-Config Batch Processing**:
+  - **Select Entire Folder OR Specific Videos**: Click **Select Folder...** (auto-scans all valid videos with checkboxes) or **Select Videos...** (multi-select specific files). Defaults to full **✨ Auto-Detect Vials & Width Calibration (`2.5 cm`)** with zero `.cfg` needed (fixed `.cfg` mode still available).
+  - **Auto-Created Output Subfolder (`FreeClimber_Batch_YYYYMMDD_HHMMSS/`)** inside your video folder containing:
+    - **`batch_results.xlsx`** (styled 2-sheet Excel workbook):
+      - **Sheet 1 (`Summary`)**: **Vertical column-per-video layout** with **`Vial_1..Vial_N` placed right at the top** (ready to copy straight into GraphPad Prism / Excel), followed by **`Mean (cm/s)`**, `SD`, `Pooled`, `Scale`, and frame metadata.
+      - **Sheet 2 (`Per_Vial`)**: Tidy long-format table with every individual vial's speed, `R`, regression frame window, and ROI coordinates.
+    - **Per-Video Visual QC Snapshots (`01_<video>_check.png`, ...)**: 2-panel verification images (Top: settled experiment-start frame with Red ROI + Green `V1..Vn` boxes; Bottom: mid-climb tracked frame with colored fly circles & per-vial speeds) so you can visually verify every video in seconds.
+  - **⏹ Stop Anytime (Incremental Atomic Saving)**: Every completed video writes its check PNG and updates `batch_results.xlsx` immediately — clicking **Stop** mid-batch safely preserves 100% of completed videos.
+
+---
+
+### Included from `v0.7.0`
 - **✨ Auto-Detect Vials & Width-Only Scale Calibration (`2.5 cm`)**:
   - Automatically counts all active vials, draws individual per-vial green boxes (`V1, V2, ...`), calibrates **`px/cm`** purely from vial outer width (default `2.5 cm`, supporting **both single vials and stacked 2× double-vials**), and checks `cm/s` automatically.
   - **One-Click `⚡ Auto-Detect & Run`**: Go directly from raw video → detected vials → calibrated `cm/s` speeds with zero `.cfg` setup.

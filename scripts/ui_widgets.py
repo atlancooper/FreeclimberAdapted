@@ -188,7 +188,8 @@ class CardPanel(wx.Panel):
         self._outer = wx.BoxSizer(wx.VERTICAL)
         self.title_ctrl = None
         if title is not None:
-            self.title_ctrl = wx.StaticText(self, label=title)
+            self.title_ctrl = wx.StaticText(self, label='')
+            self.title_ctrl.SetLabelText(title)
             self.title_ctrl.SetFont(Theme.font(9, bold=True))
             self.title_ctrl.SetForegroundColour(Theme.TEXT)
             self.title_ctrl.SetBackgroundColour(Theme.SURFACE)

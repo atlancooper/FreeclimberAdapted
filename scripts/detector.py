@@ -6,7 +6,7 @@
 ## Date      : December 2020
 ## Purpose   : Script contains main functions used in FreeClimber package, as well as added functionality
 
-version = '0.7.0'
+version = '0.8.0'
 publication = False
 
 import ast

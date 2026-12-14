@@ -5,7 +5,7 @@
 ## Created by: Adam N. Spierer (modernized & localized v0.6.0)
 ## Purpose   : Crisp HiDPI 1080p minimalist bilingual GUI wrapper for FreeClimber
 
-version = '0.7.0'
+version = '0.8.0'
 doi = 'https://doi.org/10.1242/jeb.229377'
 
 import os
@@ -478,17 +478,31 @@ class ExportImagesDialog(wx.Dialog):
 
 
 class BatchProcessDialog(wx.Dialog):
-    """Modern localized GUI dialog for running FreeClimber_main batch processing."""
-    def __init__(self, parent, default_cfg='', lang='zh'):
+    """Smart sequential batch processor:
+      - Pick an entire folder OR multi-select specific videos.
+      - Auto-detect vials + width-only cm/s calibration (or optional fixed .cfg).
+      - Automatically creates a new subfolder inside the target folder with:
+          * Styled 2-sheet Excel workbook (`batch_results.xlsx`) updated after every video
+          * Per-video vial-check PNG (`01_<name>_check.png`) for instant visual QC
+      - Stop anytime ("做到哪是哪"): preserves all completed videos & Excel rows immediately!
+    """
+    def __init__(self, parent, default_dir='', default_cfg='', vial_width_cm=2.5, spot_params=None, lang='en'):
         self.lang = lang
+        self._default_dir = default_dir or ''
+        self._spot_params = dict(spot_params or {})
+        self._video_paths = []
+        self._base_folder = ''
+        self._out_dir = ''
+        self._worker = None
+        self._stop_event = threading.Event()
+
         super().__init__(
             parent,
             title=tr('batch_title', lang),
-            size=parent.FromDIP(wx.Size(680, 500)),
+            size=parent.FromDIP(wx.Size(820, 670)),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )
-        self._worker = None
-        self._stop_event = threading.Event()
+        self.SetMinSize(parent.FromDIP(wx.Size(680, 560)))
         self.SetBackgroundColour(Theme.BG)
         d = self.FromDIP
 
@@ -496,85 +510,121 @@ class BatchProcessDialog(wx.Dialog):
         panel.SetBackgroundColour(Theme.BG)
         vbox = wx.BoxSizer(wx.VERTICAL)
 
-        cfg_card = CardPanel(panel, pad=12)
+        # ---- Card 1: Video Queue (Folder or Multi-Select Videos) ----
+        file_card = CardPanel(panel, title=tr('batch_sec_files', lang), pad=10)
+
+        pick_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_pick_folder = FlatButton(file_card, label=tr('batch_btn_folder', lang), variant='primary', size=wx.Size(124, 28))
+        self.btn_pick_files = FlatButton(file_card, label=tr('batch_btn_files', lang), variant='accent_soft', size=wx.Size(126, 28))
+        self.chk_sub = wx.CheckBox(file_card, label=tr('batch_chk_sub', lang))
+        self.chk_sub.SetFont(Theme.font(8.3))
+        self.chk_sub.SetBackgroundColour(Theme.SURFACE)
+        self.chk_sub.SetValue(False)
+
+        self.btn_sel_all = FlatButton(file_card, label=tr('batch_btn_all', lang), variant='ghost', size=wx.Size(48, 24))
+        self.btn_sel_none = FlatButton(file_card, label=tr('batch_btn_none', lang), variant='ghost', size=wx.Size(52, 24))
+        self.btn_clear = FlatButton(file_card, label=tr('batch_btn_clear', lang), variant='ghost', size=wx.Size(52, 24))
+        self.lbl_count = wx.StaticText(file_card, label=tr('batch_count', lang, sel=0, tot=0))
+        self.lbl_count.SetFont(Theme.font(8.5, bold=True))
+        self.lbl_count.SetForegroundColour(Theme.ACCENT)
+        self.lbl_count.SetBackgroundColour(Theme.SURFACE)
+
+        self.btn_pick_folder.Bind(wx.EVT_BUTTON, self._on_pick_folder)
+        self.btn_pick_files.Bind(wx.EVT_BUTTON, self._on_pick_files)
+        self.btn_sel_all.Bind(wx.EVT_BUTTON, self._on_sel_all)
+        self.btn_sel_none.Bind(wx.EVT_BUTTON, self._on_sel_none)
+        self.btn_clear.Bind(wx.EVT_BUTTON, self._on_clear_list)
+
+        pick_row.Add(self.btn_pick_folder, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        pick_row.Add(self.btn_pick_files, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(10))
+        pick_row.Add(self.chk_sub, 0, wx.ALIGN_CENTER_VERTICAL)
+        pick_row.AddStretchSpacer(1)
+        pick_row.Add(self.lbl_count, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        pick_row.Add(self.btn_sel_all, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(3))
+        pick_row.Add(self.btn_sel_none, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(3))
+        pick_row.Add(self.btn_clear, 0, wx.ALIGN_CENTER_VERTICAL)
+        file_card.body.Add(pick_row, 0, wx.EXPAND | wx.BOTTOM, d(8))
+
+        self.chk_list = wx.CheckListBox(file_card, size=wx.Size(-1, d(148)))
+        self.chk_list.SetFont(Theme.font(8.8))
+        self.chk_list.Bind(wx.EVT_CHECKLISTBOX, self._on_check_changed)
+        file_card.body.Add(self.chk_list, 1, wx.EXPAND | wx.BOTTOM, d(6))
+
+        self.lbl_out_hint = wx.StaticText(file_card, label=tr('batch_out_hint', lang))
+        self.lbl_out_hint.SetFont(Theme.font(8.0))
+        self.lbl_out_hint.SetForegroundColour(Theme.TEXT_MUTED)
+        self.lbl_out_hint.SetBackgroundColour(Theme.SURFACE)
+        file_card.body.Add(self.lbl_out_hint, 0, wx.EXPAND)
+        vbox.Add(file_card, 0, wx.EXPAND | wx.ALL, d(10))
+
+        # ---- Card 2: Mode (Auto-Detect vs Fixed .cfg) ----
+        mode_card = CardPanel(panel, title=tr('batch_sec_mode', lang), pad=10)
+
+        auto_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.rb_auto = wx.RadioButton(mode_card, label=tr('batch_mode_auto', lang).replace('&', '&&'), style=wx.RB_GROUP)
+        self.rb_auto.SetFont(Theme.font(8.8, bold=True))
+        self.rb_auto.SetBackgroundColour(Theme.SURFACE)
+        self.rb_auto.SetValue(True)
+        lbl_vw = wx.StaticText(mode_card, label=tr('batch_vial_w_lbl', lang))
+        lbl_vw.SetFont(Theme.font(8.5))
+        lbl_vw.SetForegroundColour(Theme.TEXT_SECONDARY)
+        lbl_vw.SetBackgroundColour(Theme.SURFACE)
+        self.txt_vial_w = wx.TextCtrl(mode_card, value=str(vial_width_cm), size=d(wx.Size(58, 24)))
+        self.txt_vial_w.SetFont(Theme.font(8.8))
+        auto_row.Add(self.rb_auto, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        auto_row.Add(lbl_vw, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(4))
+        auto_row.Add(self.txt_vial_w, 0, wx.ALIGN_CENTER_VERTICAL)
+        mode_card.body.Add(auto_row, 0, wx.EXPAND | wx.BOTTOM, d(6))
+
         cfg_row = wx.BoxSizer(wx.HORIZONTAL)
-        lbl_cfg = wx.StaticText(cfg_card, label=tr('batch_cfg_lbl', lang))
-        lbl_cfg.SetFont(Theme.font(9, bold=True))
-        lbl_cfg.SetForegroundColour(Theme.TEXT)
-        self.txt_cfg = wx.TextCtrl(cfg_card, value=default_cfg or '')
-        self.txt_cfg.SetFont(Theme.font(9))
-        btn_cfg = FlatButton(cfg_card, label=tr('batch_browse', lang), variant='secondary', size=wx.Size(78, 28))
-        btn_cfg.Bind(wx.EVT_BUTTON, self._on_browse_cfg)
-        cfg_row.Add(lbl_cfg, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
-        cfg_row.Add(self.txt_cfg, 1, wx.EXPAND | wx.RIGHT, d(8))
-        cfg_row.Add(btn_cfg, 0, wx.ALIGN_CENTER_VERTICAL)
-        cfg_card.body.Add(cfg_row, 0, wx.EXPAND)
+        self.rb_cfg = wx.RadioButton(mode_card, label=tr('batch_mode_cfg', lang))
+        self.rb_cfg.SetFont(Theme.font(8.6))
+        self.rb_cfg.SetBackgroundColour(Theme.SURFACE)
+        self.txt_cfg = wx.TextCtrl(mode_card, value=default_cfg or '')
+        self.txt_cfg.SetFont(Theme.font(8.6))
+        self.btn_cfg = FlatButton(mode_card, label=tr('batch_browse', lang), variant='secondary', size=wx.Size(76, 26))
+        self.btn_cfg.Bind(wx.EVT_BUTTON, self._on_browse_cfg)
+        self.rb_auto.Bind(wx.EVT_RADIOBUTTON, self._on_mode_toggle)
+        self.rb_cfg.Bind(wx.EVT_RADIOBUTTON, self._on_mode_toggle)
+        cfg_row.Add(self.rb_cfg, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(6))
+        cfg_row.Add(self.txt_cfg, 1, wx.EXPAND | wx.RIGHT, d(6))
+        cfg_row.Add(self.btn_cfg, 0, wx.ALIGN_CENTER_VERTICAL)
+        mode_card.body.Add(cfg_row, 0, wx.EXPAND)
+        self._sync_mode_controls()
+        vbox.Add(mode_card, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, d(10))
 
-        self.radio_mode = wx.RadioBox(
-            cfg_card,
-            label=tr('batch_mode_box', lang),
-            choices=[
-                tr('batch_mode_all', lang),
-                tr('batch_mode_undone', lang),
-                tr('batch_mode_custom', lang),
-            ],
-            majorDimension=1,
-            style=wx.RA_SPECIFY_ROWS,
-        )
-        self.radio_mode.SetFont(Theme.font(9))
-        self.radio_mode.SetBackgroundColour(Theme.SURFACE)
-        self.radio_mode.Bind(wx.EVT_RADIOBOX, self._on_mode_change)
-        cfg_card.body.Add(self.radio_mode, 0, wx.EXPAND | wx.TOP, d(10))
+        # ---- Card 3: Live Progress & Log ----
+        log_card = CardPanel(panel, title=tr('batch_sec_prog', lang), pad=10)
+        self.lbl_status = wx.StaticText(log_card, label=tr('batch_status_idle', lang))
+        self.lbl_status.SetFont(Theme.font(8.5, bold=True))
+        self.lbl_status.SetForegroundColour(Theme.TEXT)
+        self.lbl_status.SetBackgroundColour(Theme.SURFACE)
+        log_card.body.Add(self.lbl_status, 0, wx.EXPAND | wx.BOTTOM, d(6))
 
-        prc_row = wx.BoxSizer(wx.HORIZONTAL)
-        lbl_prc = wx.StaticText(cfg_card, label=tr('batch_prc_lbl', lang))
-        lbl_prc.SetFont(Theme.font(9))
-        lbl_prc.SetForegroundColour(Theme.TEXT_SECONDARY)
-        self.txt_prc = wx.TextCtrl(cfg_card, value='')
-        self.txt_prc.SetFont(Theme.font(9))
-        self.txt_prc.Enable(False)
-        self.btn_prc = FlatButton(cfg_card, label=tr('batch_browse', lang), variant='secondary', size=wx.Size(78, 28))
-        self.btn_prc.Enable(False)
-        self.btn_prc.Bind(wx.EVT_BUTTON, self._on_browse_prc)
-        prc_row.Add(lbl_prc, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
-        prc_row.Add(self.txt_prc, 1, wx.EXPAND | wx.RIGHT, d(8))
-        prc_row.Add(self.btn_prc, 0, wx.ALIGN_CENTER_VERTICAL)
-        cfg_card.body.Add(prc_row, 0, wx.EXPAND | wx.TOP, d(8))
-
-        opt_row = wx.BoxSizer(wx.HORIZONTAL)
-        self.chk_opt_plots = wx.CheckBox(cfg_card, label=tr('batch_opt_plots', lang))
-        self.chk_opt_plots.SetFont(Theme.font(8.5))
-        self.chk_opt_plots.SetBackgroundColour(Theme.SURFACE)
-        self.chk_concat = wx.CheckBox(cfg_card, label=tr('batch_concat', lang))
-        self.chk_concat.SetFont(Theme.font(8.5))
-        self.chk_concat.SetBackgroundColour(Theme.SURFACE)
-        self.chk_concat.SetValue(True)
-        opt_row.Add(self.chk_opt_plots, 0, wx.RIGHT, d(16))
-        opt_row.Add(self.chk_concat, 0)
-        cfg_card.body.Add(opt_row, 0, wx.TOP, d(10))
-
-        vbox.Add(cfg_card, 0, wx.EXPAND | wx.ALL, d(12))
-
-        log_card = CardPanel(panel, pad=12)
-        self.gauge = wx.Gauge(log_card, range=100, size=(-1, d(14)))
+        self.gauge = wx.Gauge(log_card, range=100, size=wx.Size(-1, d(14)))
         log_card.body.Add(self.gauge, 0, wx.EXPAND | wx.BOTTOM, d(8))
 
         self.txt_log = wx.TextCtrl(log_card, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.HSCROLL)
-        self.txt_log.SetFont(Theme.font(8.5))
+        self.txt_log.SetFont(Theme.font(8.4))
         self.txt_log.SetBackgroundColour(Theme.SURFACE_ALT)
         log_card.body.Add(self.txt_log, 1, wx.EXPAND)
-        vbox.Add(log_card, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, d(12))
+        vbox.Add(log_card, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, d(10))
 
+        # ---- Bottom Action Bar ----
         btn_row = wx.BoxSizer(wx.HORIZONTAL)
-        self.btn_start = FlatButton(panel, label=tr('batch_start', lang), variant='primary', size=wx.Size(130, 32))
-        self.btn_stop = FlatButton(panel, label=tr('batch_stop', lang), variant='secondary', size=wx.Size(80, 32))
+        self.btn_open_out = FlatButton(panel, label=tr('batch_open_out', lang), variant='accent_soft', size=wx.Size(142, 32))
+        self.btn_open_out.Enable(False)
+        self.btn_start = FlatButton(panel, label=tr('batch_start', lang), variant='primary', size=wx.Size(142, 32))
+        self.btn_stop = FlatButton(panel, label=tr('batch_stop', lang), variant='secondary', size=wx.Size(102, 32))
         self.btn_stop.Enable(False)
-        self.btn_close = FlatButton(panel, label=tr('batch_close', lang), variant='ghost', size=wx.Size(80, 32))
+        self.btn_close = FlatButton(panel, label=tr('batch_close', lang), variant='ghost', size=wx.Size(76, 32))
 
+        self.btn_open_out.Bind(wx.EVT_BUTTON, self._on_open_output_dir)
         self.btn_start.Bind(wx.EVT_BUTTON, self._on_start)
         self.btn_stop.Bind(wx.EVT_BUTTON, self._on_stop)
         self.btn_close.Bind(wx.EVT_BUTTON, self._on_close)
 
+        btn_row.Add(self.btn_open_out, 0, wx.RIGHT, d(8))
         btn_row.AddStretchSpacer(1)
         btn_row.Add(self.btn_start, 0, wx.RIGHT, d(8))
         btn_row.Add(self.btn_stop, 0, wx.RIGHT, d(8))
@@ -585,85 +635,208 @@ class BatchProcessDialog(wx.Dialog):
         self.Bind(wx.EVT_CLOSE, self._on_close)
         self.CentreOnParent()
 
+    def _sync_mode_controls(self):
+        is_auto = self.rb_auto.GetValue()
+        self.txt_vial_w.Enable(is_auto)
+        self.txt_cfg.Enable(not is_auto)
+        self.btn_cfg.Enable(not is_auto)
+
+    def _on_mode_toggle(self, event):
+        self._sync_mode_controls()
+
+    def _refresh_queue_ui(self):
+        self.chk_list.Clear()
+        for p in self._video_paths:
+            if self._base_folder:
+                try:
+                    disp = os.path.relpath(p, self._base_folder)
+                except Exception:
+                    disp = os.path.basename(p)
+            else:
+                disp = os.path.basename(p)
+            idx = self.chk_list.Append(disp)
+            self.chk_list.Check(idx, True)
+        self._update_count_label()
+        if self._base_folder:
+            self.lbl_out_hint.SetLabelText(tr('batch_out_dir_set', self.lang, folder=self._base_folder))
+        else:
+            self.lbl_out_hint.SetLabelText(tr('batch_out_hint', self.lang))
+
+    def _update_count_label(self):
+        tot = len(self._video_paths)
+        sel = len(self.chk_list.GetCheckedItems())
+        self.lbl_count.SetLabelText(tr('batch_count', self.lang, sel=sel, tot=tot))
+
+    def _on_check_changed(self, event):
+        self._update_count_label()
+
+    def _on_pick_folder(self, event):
+        with wx.DirDialog(
+            self,
+            tr('batch_dlg_pick_folder', self.lang),
+            defaultPath=self._base_folder or self._default_dir or '',
+            style=wx.DD_DEFAULT_STYLE | wx.DD_DIR_MUST_EXIST,
+        ) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            folder = dlg.GetPath()
+        vids = FreeClimber_main.discover_videos_in_folder(folder, recursive=self.chk_sub.GetValue())
+        if not vids:
+            wx.MessageBox(tr('batch_no_found', self.lang), tr('batch_title', self.lang), wx.OK | wx.ICON_INFORMATION, self)
+            return
+        self._base_folder = folder
+        self._video_paths = vids
+        self._refresh_queue_ui()
+
+    def _on_pick_files(self, event):
+        with wx.FileDialog(
+            self,
+            tr('batch_dlg_pick_files', self.lang),
+            defaultDir=self._base_folder or self._default_dir or '',
+            wildcard="Video files (*.mp4;*.mov;*.avi;*.h264;*.mkv;*.m4v)|*.mp4;*.mov;*.avi;*.h264;*.mkv;*.m4v|All files (*.*)|*.*",
+            style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST | wx.FD_MULTIPLE,
+        ) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            paths = dlg.GetPaths()
+        if not paths:
+            return
+        try:
+            self._base_folder = os.path.commonpath([os.path.dirname(os.path.abspath(p)) for p in paths])
+        except Exception:
+            self._base_folder = os.path.dirname(os.path.abspath(paths[0]))
+        self._video_paths = sorted(paths)
+        self._refresh_queue_ui()
+
+    def _on_sel_all(self, event):
+        for i in range(self.chk_list.GetCount()):
+            self.chk_list.Check(i, True)
+        self._update_count_label()
+
+    def _on_sel_none(self, event):
+        for i in range(self.chk_list.GetCount()):
+            self.chk_list.Check(i, False)
+        self._update_count_label()
+
+    def _on_clear_list(self, event):
+        self._video_paths = []
+        self._base_folder = ''
+        self._refresh_queue_ui()
+
     def _on_browse_cfg(self, event):
         with wx.FileDialog(
-            self, tr('dlg_open_cfg', self.lang), "", "",
+            self, tr('dlg_open_cfg', self.lang), self._base_folder or self._default_dir or "", "",
             "Config files (*.cfg)|*.cfg|All files (*.*)|*.*",
             wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
         ) as dlg:
             if dlg.ShowModal() == wx.ID_OK:
                 self.txt_cfg.SetValue(dlg.GetPath())
 
-    def _on_browse_prc(self, event):
-        with wx.FileDialog(
-            self, tr('dlg_open_prc', self.lang), "", "",
-            "Process files (*.prc)|*.prc|All files (*.*)|*.*",
-            wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
-        ) as dlg:
-            if dlg.ShowModal() == wx.ID_OK:
-                self.txt_prc.SetValue(dlg.GetPath())
-
-    def _on_mode_change(self, event):
-        is_custom = (self.radio_mode.GetSelection() == 2)
-        self.txt_prc.Enable(is_custom)
-        self.btn_prc.Enable(is_custom)
+    def _set_running_ui(self, running):
+        for ctrl in (self.btn_pick_folder, self.btn_pick_files, self.chk_sub,
+                     self.btn_sel_all, self.btn_sel_none, self.btn_clear,
+                     self.chk_list, self.rb_auto, self.rb_cfg, self.btn_start):
+            ctrl.Enable(not running)
+        if not running:
+            self._sync_mode_controls()
+        else:
+            self.txt_vial_w.Enable(False)
+            self.txt_cfg.Enable(False)
+            self.btn_cfg.Enable(False)
+        self.btn_stop.Enable(running)
 
     def _append_log(self, text):
         self.txt_log.AppendText(text + '\n')
 
-    def _on_progress(self, current, total, msg):
+    def _on_progress(self, current, total, msg, out_dir=None):
         def _update():
             if not self:
                 return
+            if out_dir and os.path.isdir(out_dir):
+                self._out_dir = out_dir
+                self.btn_open_out.Enable(True)
             if total > 0:
                 self.gauge.SetRange(total)
                 self.gauge.SetValue(min(current, total))
+            self.lbl_status.SetLabelText(msg)
             self._append_log(msg)
         wx.CallAfter(_update)
 
     def _on_start(self, event):
-        cfg_path = self.txt_cfg.GetValue().strip()
-        if not cfg_path or not os.path.isfile(cfg_path):
-            wx.MessageBox(tr('batch_missing_cfg', self.lang), tr('batch_title', self.lang), wx.OK | wx.ICON_WARNING, self)
+        checked_indices = list(self.chk_list.GetCheckedItems())
+        selected_videos = [self._video_paths[i] for i in checked_indices if 0 <= i < len(self._video_paths)]
+        if not selected_videos:
+            wx.MessageBox(tr('batch_no_videos', self.lang), tr('batch_title', self.lang), wx.OK | wx.ICON_WARNING, self)
             return
 
-        sel = self.radio_mode.GetSelection()
-        mode = ('all', 'undone', 'custom')[sel]
-        custom_file = self.txt_prc.GetValue().strip() if mode == 'custom' else None
-        if mode == 'custom' and (not custom_file or not os.path.isfile(custom_file)):
-            wx.MessageBox(tr('batch_missing_prc', self.lang), tr('batch_title', self.lang), wx.OK | wx.ICON_WARNING, self)
-            return
-
-        opt_plots = self.chk_opt_plots.GetValue()
-        no_concat = not self.chk_concat.GetValue()
+        cfg_path = None
+        vial_w = 2.5
+        if self.rb_cfg.GetValue():
+            cfg_path = self.txt_cfg.GetValue().strip()
+            if not cfg_path or not os.path.isfile(cfg_path):
+                wx.MessageBox(tr('batch_missing_cfg', self.lang), tr('batch_title', self.lang), wx.OK | wx.ICON_WARNING, self)
+                return
+        else:
+            try:
+                vial_w = float(self.txt_vial_w.GetValue())
+                if vial_w <= 0:
+                    vial_w = 2.5
+            except Exception:
+                vial_w = 2.5
 
         self.txt_log.Clear()
         self.gauge.SetValue(0)
+        self._out_dir = ''
+        self.btn_open_out.Enable(False)
         self._stop_event.clear()
-        self.btn_start.Enable(False)
-        self.btn_stop.Enable(True)
+        self._set_running_ui(True)
+
+        base_folder = self._base_folder
+        spot_params = dict(self._spot_params)
+        lang = self.lang
 
         def _run():
+            res = None
+            err = None
             try:
-                summary = FreeClimber_main.run_batch(
+                res = FreeClimber_main.run_auto_batch(
+                    video_files=selected_videos,
+                    base_folder=base_folder,
+                    vial_width_cm=vial_w,
                     config_file=cfg_path,
-                    mode=mode,
-                    custom_file=custom_file,
-                    optimization_plots=opt_plots,
-                    no_concat=no_concat,
+                    spot_params=spot_params,
+                    lang=lang,
                     progress_cb=self._on_progress,
                     stop_event=self._stop_event,
                 )
-                if summary.get('results_path'):
-                    self._on_progress(summary['total'], summary['total'],
-                                      "results.csv -> %s" % summary['results_path'])
             except Exception as exc:
-                wx.CallAfter(self._append_log, "ERROR: %s" % exc)
+                err = exc
             finally:
                 def _done():
-                    if self:
-                        self.btn_start.Enable(True)
-                        self.btn_stop.Enable(False)
+                    if not self:
+                        return
+                    self._set_running_ui(False)
+                    if err is not None:
+                        self._append_log("ERROR: %s" % err)
+                        wx.MessageBox(str(err), tr('batch_title', lang), wx.OK | wx.ICON_ERROR, self)
+                    elif res is not None:
+                        if res.get('out_dir') and os.path.isdir(res['out_dir']):
+                            self._out_dir = res['out_dir']
+                            self.btn_open_out.Enable(True)
+                        if res.get('cancelled'):
+                            wx.MessageBox(
+                                tr('batch_stopped_body', lang, ok=res['completed'], fail=res['failed'], out_dir=res['out_dir']),
+                                tr('batch_stopped_title', lang),
+                                wx.OK | wx.ICON_INFORMATION,
+                                self,
+                            )
+                        else:
+                            wx.MessageBox(
+                                tr('batch_done_body', lang, ok=res['completed'], fail=res['failed'], out_dir=res['out_dir']),
+                                tr('batch_done_title', lang),
+                                wx.OK | wx.ICON_INFORMATION,
+                                self,
+                            )
                 wx.CallAfter(_done)
 
         self._worker = threading.Thread(target=_run, daemon=True)
@@ -671,8 +844,25 @@ class BatchProcessDialog(wx.Dialog):
 
     def _on_stop(self, event):
         self._stop_event.set()
-        self._append_log(tr('batch_stopping', self.lang))
+        msg = tr('batch_stopping', self.lang)
+        self.lbl_status.SetLabelText(msg)
+        self._append_log(msg)
         self.btn_stop.Enable(False)
+
+    def _on_open_output_dir(self, event):
+        if not self._out_dir or not os.path.isdir(self._out_dir):
+            return
+        try:
+            if sys.platform == 'win32':
+                os.startfile(self._out_dir)
+            elif sys.platform == 'darwin':
+                import subprocess
+                subprocess.Popen(['open', self._out_dir])
+            else:
+                import subprocess
+                subprocess.Popen(['xdg-open', self._out_dir])
+        except Exception:
+            pass
 
     def _on_close(self, event):
         if self._worker and self._worker.is_alive():
@@ -2600,7 +2790,30 @@ class main_gui(wx.Frame):
             candidate = os.path.join(self.folder, self.name + '.cfg')
             if os.path.isfile(candidate):
                 default_cfg = candidate
-        with BatchProcessDialog(self, default_cfg=default_cfg, lang=self.lang) as dlg:
+        def _fval(ctrl, fb):
+            try:
+                return float(ctrl.GetValue())
+            except Exception:
+                return fb
+        spot_params = {
+            'diameter': int(round(_fval(self.input_diameter, 7))),
+            'maxsize': int(round(_fval(self.input_maxsize, 11))),
+            'minmass': _fval(self.input_minmass, 100),
+            'threshold': self.input_threshold.GetValue().strip() or '"auto"',
+            'ecc_low': _fval(self.input_ecc_low, 0.0),
+            'ecc_high': _fval(self.input_ecc_high, 1.0),
+            'trim_outliers': bool(self.input_checkBox_trim_outliers.GetValue()),
+            'outlier_TB': _fval(self.input_outlier_TB, 1.0),
+            'outlier_LR': _fval(self.input_outlier_LR, 3.0),
+        }
+        with BatchProcessDialog(
+            self,
+            default_dir=self.folder or self.input_path_project.GetValue().strip(),
+            default_cfg=default_cfg,
+            vial_width_cm=self._get_vial_width_cm(),
+            spot_params=spot_params,
+            lang=self.lang,
+        ) as dlg:
             dlg.ShowModal()
 
     def _on_browse_project_dir(self, event):

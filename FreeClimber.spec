@@ -32,6 +32,7 @@ a = Analysis(
         'scipy.stats',
         'cv2',
         'wx',
+        'openpyxl',
     ],
     hookspath=[],
     hooksconfig={
@@ -101,7 +102,7 @@ if sys.platform == 'darwin':
         bundle_identifier='com.atlancooper.freeclimber',
         info_plist={
             'CFBundleDisplayName': 'FreeClimber',
-            'CFBundleShortVersionString': '0.7.0',
+            'CFBundleShortVersionString': '0.8.0',
             'NSHighResolutionCapable': True,
         },
     )
