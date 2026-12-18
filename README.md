@@ -32,9 +32,24 @@ Select an entire folder or pick specific videos, click **`▶ Start Batch`**, an
 
 ---
 
-## What's New in This Adapted Edition (`v0.8.0`)
+## What's New in This Adapted Edition (`v0.8.5`)
 
-- **📦 Smart Zero-Config Batch Processing (`v0.8.0`)**:
+- **⏱️ 3 Velocity Timing Modes + Visual Timeline Truncation (`v0.8.3`–`v0.8.5`)**:
+  - Pinned prominently above the dynamic **`⚡ Auto-Detect & Run`** button (always visible without scrolling, showing the active mode right on the button):
+    1. **Full clip (per-vial · default)** — original FreeClimber independent per-vial sliding window.
+    2. **Half to top (T50 · same time)** — stops as soon as ≥50% of flies in the fastest vial reach 80% height and evaluates all vials over the identical `[0, T50]` window.
+    3. **Fixed first N sec (same time)** — RING-style shared duration window (e.g. first 5 s).
+  - In Modes 2 & 3, the 6-panel plots, blue timeline bar (with crisp red stop marker & full-clip recovery on Back to ROI), playback loop, and exported MP4 videos all cleanly truncate at the stop frame.
+- **📐 Automatic Perspective Trapezoid Vial Detection (`v0.8.4`)**:
+  - Automatically detects camera keystone / tilt (top wider than bottom or vice versa) and fits per-vial **perspective trapezoids** across ROI preview, check frames, tracking overlay videos, and batch QC snapshots — while keeping straight racks vertical and straightening Dots-Only coordinate columns.
+- **🧹 Anti-Flicker, Shift-Tolerant Background & Fixed Auto-Threshold (`v0.8.5`)**:
+  - Automatically removes 50/60 Hz fluorescent rolling-shutter horizontal banding and suppresses 1–2 px glass-wall / rack-edge wobble ghosting without affecting real flies.
+  - Fixes the legacy `find_threshold` bin-index bug with outlier-safe bimodal signal thresholding, eliminating glass-wall false positives.
+- **📊 Upgraded 6-Panel Results View & Per-Frame Coordinates Excel (`v0.8.2`)**:
+  - Replaces Mass & Signal histograms in the 6-panel workspace with **live-scrubbable Dots-Only Coordinates** and a **Per-Vial Climbing Velocity Bar Chart** (Mass & Signal histograms remain available as an optional HD export).
+  - Export **Per-Frame Coordinates Excel (`.coordinates.xlsx`)** with 3 sheets (`Filtered_Coords`, `Per_Frame_Mean`, `Slopes`) in both single-video export and Batch Process.
+- **📦 Smart Zero-Config Batch Processing & Hidden-File Filtering (`v0.8.0`–`v0.8.1`)**:
+  - Automatically skips macOS `._*` AppleDouble files, dotfiles, and Office temp stubs.
   - **Flexible Queue Selection**: Pick an **entire folder** (with optional subfolders & checkboxes) OR **multi-select specific videos** directly — no `.cfg` required (optional fixed `.cfg` mode still supported).
   - **Auto-Created Output Subfolder (`FreeClimber_Batch_YYYYMMDD_HHMMSS/`)**: Automatically created inside the selected video folder with:
     - **Prism-Ready Excel Workbook (`batch_results.xlsx`)**: Sheet 1 (`Summary`) uses a **vertical column-per-video layout** with **`Vial_1..Vial_N` right at the top** followed by `Mean`, `SD`, `Pooled`, scale, and frame info; Sheet 2 (`Per_Vial`) provides tidy long-format per-vial metrics.
@@ -73,7 +88,7 @@ Select an entire folder or pick specific videos, click **`▶ Start Batch`**, an
 
 Tested on `example/w1118_m_2_1.mp4` (145 frames, 1280×960) with `example/example.cfg`:
 
-| Stage | Original Upstream (`v0.4.0`, Adam Spierer) | This Adapted Edition (`v0.8.0`, Zhenyu) | Speedup |
+| Stage | Original Upstream (`v0.4.0`, Adam Spierer) | This Adapted Edition (`v0.8.5`, Zhenyu) | Speedup |
 | --- | ---: | ---: | ---: |
 | Video decoding (`video_to_array`) | 2.92 s | **0.44 s** | **6.7×** |
 | Crop + grayscale + median background (`step_1`) | 5.59 s | **0.31 s** | **18.3×** |

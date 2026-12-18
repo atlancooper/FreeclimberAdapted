@@ -5,7 +5,7 @@
 ## Created by: Adam N. Spierer (modernized & localized v0.6.0)
 ## Purpose   : Crisp HiDPI 1080p minimalist bilingual GUI wrapper for FreeClimber
 
-version = '0.8.0'
+version = '0.8.5'
 doi = 'https://doi.org/10.1242/jeb.229377'
 
 import os
@@ -66,18 +66,20 @@ matplotlib = None
 FigureCanvas = None
 Figure = None
 Rectangle = None
+Polygon = None
 Line2D = None
 detector = None
 parse_config_line = None
 export_trimmed_video = None
+unpack_vial_box = None
 FreeClimber_main = None
 _HEAVY_LOADED = False
 
 
 def _load_heavy_modules(progress_cb=None):
     """Import heavy plotting & computer-vision dependencies (safe to run behind SplashFrame)."""
-    global matplotlib, FigureCanvas, Figure, Rectangle, Line2D
-    global detector, parse_config_line, export_trimmed_video, FreeClimber_main, _HEAVY_LOADED
+    global matplotlib, FigureCanvas, Figure, Rectangle, Polygon, Line2D
+    global detector, parse_config_line, export_trimmed_video, unpack_vial_box, FreeClimber_main, _HEAVY_LOADED
     if _HEAVY_LOADED:
         return
 
@@ -94,12 +96,13 @@ def _load_heavy_modules(progress_cb=None):
     _mpl.rcParams['figure.facecolor'] = '#FFFFFF'
     from matplotlib.backends.backend_wxagg import FigureCanvasWxAgg as _FigureCanvas
     from matplotlib.figure import Figure as _Figure
-    from matplotlib.patches import Rectangle as _Rectangle
+    from matplotlib.patches import Rectangle as _Rectangle, Polygon as _Polygon
     from matplotlib.lines import Line2D as _Line2D
     matplotlib = _mpl
     FigureCanvas = _FigureCanvas
     Figure = _Figure
     Rectangle = _Rectangle
+    Polygon = _Polygon
     Line2D = _Line2D
 
     if progress_cb:
@@ -108,11 +111,13 @@ def _load_heavy_modules(progress_cb=None):
         detector as _detector,
         parse_config_line as _parse_config_line,
         export_trimmed_video as _export_trimmed_video,
+        unpack_vial_box as _unpack_vial_box,
     )
     import FreeClimber_main as _FreeClimber_main
     detector = _detector
     parse_config_line = _parse_config_line
     export_trimmed_video = _export_trimmed_video
+    unpack_vial_box = _unpack_vial_box
     FreeClimber_main = _FreeClimber_main
 
     _HEAVY_LOADED = True
@@ -305,6 +310,7 @@ class ExportImagesDialog(wx.Dialog):
         'diagnostic',
         'roi',
         'processed',
+        'mass_signal',
         'spot_check',
     ]
 
@@ -315,7 +321,7 @@ class ExportImagesDialog(wx.Dialog):
         super().__init__(
             parent,
             title=tr('img_dlg_title', lang),
-            size=parent.FromDIP(wx.Size(620, 495)),
+            size=parent.FromDIP(wx.Size(650, 560)),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )
         self.SetBackgroundColour(Theme.BG)
@@ -355,10 +361,16 @@ class ExportImagesDialog(wx.Dialog):
         div.SetBackgroundColour(Theme.BORDER)
         card.body.Add(div, 0, wx.EXPAND | wx.TOP | wx.BOTTOM, d(6))
 
-        self.chk_csvs = wx.CheckBox(card, label=tr('img_chk_csvs', lang))
+        self.chk_coords_xlsx = wx.CheckBox(card, label=tr('img_chk_coords_xlsx', lang).replace('&', '&&'))
+        self.chk_coords_xlsx.SetFont(Theme.font(9, bold=True))
+        self.chk_coords_xlsx.SetBackgroundColour(Theme.SURFACE)
+        self.chk_coords_xlsx.SetValue(True)
+        card.body.Add(self.chk_coords_xlsx, 0, wx.BOTTOM, d(6))
+
+        self.chk_csvs = wx.CheckBox(card, label=tr('img_chk_csvs', lang).replace('&', '&&'))
         self.chk_csvs.SetFont(Theme.font(9))
         self.chk_csvs.SetBackgroundColour(Theme.SURFACE)
-        self.chk_csvs.SetValue(True)
+        self.chk_csvs.SetValue(False)
         card.body.Add(self.chk_csvs, 0, wx.BOTTOM, d(10))
 
         # DPI selector
@@ -422,8 +434,9 @@ class ExportImagesDialog(wx.Dialog):
         if self._busy:
             return
         selected = [k for k, cb in self.chk_map.items() if cb.GetValue()]
+        save_coords_xlsx = self.chk_coords_xlsx.GetValue()
         save_csvs = self.chk_csvs.GetValue()
-        if not selected and not save_csvs:
+        if not selected and not save_csvs and not save_coords_xlsx:
             wx.MessageBox(tr('img_err_none', self.lang), tr('img_dlg_title', self.lang), wx.OK | wx.ICON_WARNING, self)
             return
         out_dir = self.txt_dir.GetValue().strip()
@@ -453,6 +466,7 @@ class ExportImagesDialog(wx.Dialog):
                     check_frame=self.current_frame,
                     lang=self.lang,
                     save_csvs=save_csvs,
+                    save_coords_xlsx=save_coords_xlsx,
                     progress_cb=_prog,
                 )
                 wx.CallAfter(self._on_done, out_dir, saved, None)
@@ -486,7 +500,8 @@ class BatchProcessDialog(wx.Dialog):
           * Per-video vial-check PNG (`01_<name>_check.png`) for instant visual QC
       - Stop anytime ("做到哪是哪"): preserves all completed videos & Excel rows immediately!
     """
-    def __init__(self, parent, default_dir='', default_cfg='', vial_width_cm=2.5, spot_params=None, lang='en'):
+    def __init__(self, parent, default_dir='', default_cfg='', vial_width_cm=2.5,
+                 spot_params=None, default_timing_mode='per_vial', default_fixed_sec=5.0, lang='en'):
         self.lang = lang
         self._default_dir = default_dir or ''
         self._spot_params = dict(spot_params or {})
@@ -499,7 +514,7 @@ class BatchProcessDialog(wx.Dialog):
         super().__init__(
             parent,
             title=tr('batch_title', lang),
-            size=parent.FromDIP(wx.Size(820, 670)),
+            size=parent.FromDIP(wx.Size(830, 725)),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )
         self.SetMinSize(parent.FromDIP(wx.Size(680, 560)))
@@ -589,7 +604,46 @@ class BatchProcessDialog(wx.Dialog):
         cfg_row.Add(self.rb_cfg, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(6))
         cfg_row.Add(self.txt_cfg, 1, wx.EXPAND | wx.RIGHT, d(6))
         cfg_row.Add(self.btn_cfg, 0, wx.ALIGN_CENTER_VERTICAL)
-        mode_card.body.Add(cfg_row, 0, wx.EXPAND)
+        mode_card.body.Add(cfg_row, 0, wx.EXPAND | wx.BOTTOM, d(8))
+
+        # Timing mode & per-video coordinate Excel export options
+        opt_div = wx.Panel(mode_card, size=(-1, 1))
+        opt_div.SetBackgroundColour(Theme.BORDER)
+        mode_card.body.Add(opt_div, 0, wx.EXPAND | wx.BOTTOM, d(7))
+
+        tm_row = wx.BoxSizer(wx.HORIZONTAL)
+        lbl_tm = wx.StaticText(mode_card, label=tr('batch_timing_lbl', lang))
+        lbl_tm.SetFont(Theme.font(8.6, bold=True))
+        lbl_tm.SetForegroundColour(Theme.TEXT_SECONDARY)
+        lbl_tm.SetBackgroundColour(Theme.SURFACE)
+        self.choice_timing = wx.Choice(
+            mode_card,
+            choices=[tr('timing_per_vial', lang), tr('timing_half_to_top', lang), tr('timing_fixed_sec', lang)],
+        )
+        self.choice_timing.SetFont(Theme.font(8.6))
+        _tm_init = 1 if default_timing_mode == 'half_to_top' else (2 if default_timing_mode == 'fixed_sec' else 0)
+        self.choice_timing.SetSelection(_tm_init)
+        self.choice_timing.Bind(wx.EVT_CHOICE, self._on_timing_toggle)
+
+        self.lbl_fsec = wx.StaticText(mode_card, label=tr('batch_fixed_sec_lbl', lang))
+        self.lbl_fsec.SetFont(Theme.font(8.5))
+        self.lbl_fsec.SetForegroundColour(Theme.TEXT_SECONDARY)
+        self.lbl_fsec.SetBackgroundColour(Theme.SURFACE)
+        self.txt_fixed_sec = wx.TextCtrl(mode_card, value=str(default_fixed_sec), size=d(wx.Size(54, 24)))
+        self.txt_fixed_sec.SetFont(Theme.font(8.6))
+
+        tm_row.Add(lbl_tm, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        tm_row.Add(self.choice_timing, 1, wx.EXPAND | wx.RIGHT, d(8))
+        tm_row.Add(self.lbl_fsec, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(4))
+        tm_row.Add(self.txt_fixed_sec, 0, wx.ALIGN_CENTER_VERTICAL)
+        mode_card.body.Add(tm_row, 0, wx.EXPAND | wx.BOTTOM, d(6))
+
+        self.chk_export_coords = wx.CheckBox(mode_card, label=tr('batch_chk_coords', lang).replace('&', '&&'))
+        self.chk_export_coords.SetFont(Theme.font(8.5))
+        self.chk_export_coords.SetBackgroundColour(Theme.SURFACE)
+        self.chk_export_coords.SetValue(False)
+        mode_card.body.Add(self.chk_export_coords, 0, wx.EXPAND)
+
         self._sync_mode_controls()
         vbox.Add(mode_card, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, d(10))
 
@@ -640,8 +694,13 @@ class BatchProcessDialog(wx.Dialog):
         self.txt_vial_w.Enable(is_auto)
         self.txt_cfg.Enable(not is_auto)
         self.btn_cfg.Enable(not is_auto)
+        is_fixed = (self.choice_timing.GetSelection() == 2)
+        self.txt_fixed_sec.Enable(is_fixed)
 
     def _on_mode_toggle(self, event):
+        self._sync_mode_controls()
+
+    def _on_timing_toggle(self, event):
         self._sync_mode_controls()
 
     def _refresh_queue_ui(self):
@@ -701,6 +760,10 @@ class BatchProcessDialog(wx.Dialog):
             paths = dlg.GetPaths()
         if not paths:
             return
+        paths = [p for p in paths if FreeClimber_main.is_valid_source_video(p)]
+        if not paths:
+            wx.MessageBox(tr('batch_no_found', self.lang), tr('batch_title', self.lang), wx.OK | wx.ICON_INFORMATION, self)
+            return
         try:
             self._base_folder = os.path.commonpath([os.path.dirname(os.path.abspath(p)) for p in paths])
         except Exception:
@@ -735,7 +798,8 @@ class BatchProcessDialog(wx.Dialog):
     def _set_running_ui(self, running):
         for ctrl in (self.btn_pick_folder, self.btn_pick_files, self.chk_sub,
                      self.btn_sel_all, self.btn_sel_none, self.btn_clear,
-                     self.chk_list, self.rb_auto, self.rb_cfg, self.btn_start):
+                     self.chk_list, self.rb_auto, self.rb_cfg,
+                     self.choice_timing, self.chk_export_coords, self.btn_start):
             ctrl.Enable(not running)
         if not running:
             self._sync_mode_controls()
@@ -743,6 +807,7 @@ class BatchProcessDialog(wx.Dialog):
             self.txt_vial_w.Enable(False)
             self.txt_cfg.Enable(False)
             self.btn_cfg.Enable(False)
+            self.txt_fixed_sec.Enable(False)
         self.btn_stop.Enable(running)
 
     def _append_log(self, text):
@@ -793,6 +858,13 @@ class BatchProcessDialog(wx.Dialog):
 
         base_folder = self._base_folder
         spot_params = dict(self._spot_params)
+        tm_idx = self.choice_timing.GetSelection()
+        timing_mode = 'half_to_top' if tm_idx == 1 else ('fixed_sec' if tm_idx == 2 else 'per_vial')
+        try:
+            fixed_sec = max(0.5, float(self.txt_fixed_sec.GetValue()))
+        except Exception:
+            fixed_sec = 5.0
+        export_coords = bool(self.chk_export_coords.GetValue())
         lang = self.lang
 
         def _run():
@@ -805,6 +877,9 @@ class BatchProcessDialog(wx.Dialog):
                     vial_width_cm=vial_w,
                     config_file=cfg_path,
                     spot_params=spot_params,
+                    timing_mode=timing_mode,
+                    fixed_duration_sec=fixed_sec,
+                    export_coords=export_coords,
                     lang=lang,
                     progress_cb=self._on_progress,
                     stop_event=self._stop_event,
@@ -1323,16 +1398,42 @@ class main_gui(wx.Frame):
         self.sidebar.SetSizer(sb_sizer)
         left_sizer.Add(self.sidebar, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, d(10))
 
-        # Pinned Action Card at bottom of sidebar
+        # Pinned Action Card at bottom of sidebar (always visible without scrolling!)
         action_card = CardPanel(left_col, pad=10)
+
+        # Prominent Timing Mode selector right above the One-Click Run button
+        tm_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.lbl_timing_mode = wx.StaticText(action_card, label='')
+        self.lbl_timing_mode.SetFont(Theme.font(8.5, bold=True))
+        self.lbl_timing_mode.SetForegroundColour(Theme.ACCENT)
+        self.lbl_timing_mode.SetBackgroundColour(Theme.SURFACE)
+        self.choice_timing_mode = wx.Choice(action_card, choices=['', '', ''])
+        self.choice_timing_mode.SetFont(Theme.font(8.3))
+        self.choice_timing_mode.SetSelection(0)  # Default: per_vial (legacy independent window)
+        self.choice_timing_mode.Bind(wx.EVT_CHOICE, self._on_timing_mode_changed)
+
+        self.lbl_fixed_sec = self._make_label(action_card)
+        self.input_fixed_sec = self._make_input(action_card, '5.0', 44)
+        self.input_fixed_sec.Bind(wx.EVT_TEXT, self._on_fixed_sec_edited)
+
+        tm_row.Add(self.lbl_timing_mode, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(5))
+        tm_row.Add(self.choice_timing_mode, 1, wx.ALIGN_CENTER_VERTICAL)
+        tm_row.Add(self.lbl_fixed_sec, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, d(5))
+        tm_row.Add(self.input_fixed_sec, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, d(3))
+        action_card.body.Add(tm_row, 0, wx.EXPAND | wx.BOTTOM, d(7))
+        self._tooltip_bindings.append((self.lbl_timing_mode, 'tip_timing_mode'))
+        self._tooltip_bindings.append((self.choice_timing_mode, 'tip_timing_mode'))
+        self._tooltip_bindings.append((self.lbl_fixed_sec, 'tip_fixed_sec'))
+        self._tooltip_bindings.append((self.input_fixed_sec, 'tip_fixed_sec'))
+
         self.checkBox_save_test_files = wx.CheckBox(action_card, label='')
         self.checkBox_save_test_files.SetFont(Theme.font(8.2))
         self.checkBox_save_test_files.SetBackgroundColour(Theme.SURFACE)
         self.checkBox_save_test_files.SetValue(False)
-        action_card.body.Add(self.checkBox_save_test_files, 0, wx.BOTTOM, d(8))
+        action_card.body.Add(self.checkBox_save_test_files, 0, wx.BOTTOM, d(7))
         self._tooltip_bindings.append((self.checkBox_save_test_files, 'tip_save_on_test'))
 
-        self.button_auto_run = FlatButton(action_card, variant='accent_soft', size=wx.Size(-1, 32))
+        self.button_auto_run = FlatButton(action_card, variant='accent_soft', size=wx.Size(-1, 34))
         self.button_auto_run.Bind(wx.EVT_BUTTON, self.OnButton_AutoDetectAndRun)
         action_card.body.Add(self.button_auto_run, 0, wx.EXPAND | wx.BOTTOM, d(6))
         self._tooltip_bindings.append((self.button_auto_run, 'tip_auto_run'))
@@ -1353,6 +1454,8 @@ class main_gui(wx.Frame):
         view_row.Add(self.button_view_results, 1, wx.EXPAND | wx.LEFT, d(6))
         action_card.body.Add(view_row, 0, wx.EXPAND)
         self._action_card = action_card
+        self._left_col = left_col
+        self._sync_timing_mode_ui()
 
         left_sizer.Add(action_card, 0, wx.EXPAND | wx.ALL, d(10))
         left_col.SetSizer(left_sizer)
@@ -1500,6 +1603,17 @@ class main_gui(wx.Frame):
         self.lbl_ecc.SetLabel(self._t('lbl_ecc'))
 
         self.lbl_vials.SetLabel(self._t('lbl_vials'))
+        self.lbl_timing_mode.SetLabel(self._t('lbl_timing_short'))
+        tm_sel = self.choice_timing_mode.GetSelection()
+        if tm_sel not in (0, 1, 2):
+            tm_sel = 0
+        self.choice_timing_mode.Set([
+            self._t('timing_per_vial'),
+            self._t('timing_half_to_top'),
+            self._t('timing_fixed_sec'),
+        ])
+        self.choice_timing_mode.SetSelection(tm_sel)
+        self.lbl_fixed_sec.SetLabel(self._t('lbl_fixed_sec'))
         self.lbl_window.SetLabel(self._t('lbl_window'))
         self.lbl_bg_frames.SetLabel(self._t('lbl_bg_frames'))
         self.lbl_check_frame.SetLabel(self._t('lbl_check_frame'))
@@ -1511,7 +1625,7 @@ class main_gui(wx.Frame):
         self.button_browse_proj.SetLabel(self._t('btn_dir'))
 
         self.checkBox_save_test_files.SetLabel(self._t('chk_save_on_test').replace('&', '&&'))
-        self.button_auto_run.SetLabel(self._t('btn_auto_run'))
+        self._sync_timing_mode_ui()
         self.button_test_parameters.SetLabel(self._t('btn_run_test'))
         self.button_reload_video.SetLabel(self._t('btn_back_roi'))
         self.button_view_results.SetLabel(self._t('btn_view_results'))
@@ -1570,6 +1684,54 @@ class main_gui(wx.Frame):
         except Exception:
             return 25.0
 
+    def _get_timing_mode(self):
+        sel = self.choice_timing_mode.GetSelection()
+        if sel == 1:
+            return 'half_to_top'
+        if sel == 2:
+            return 'fixed_sec'
+        return 'per_vial'
+
+    def _get_fixed_duration_sec(self):
+        try:
+            v = float(self.input_fixed_sec.GetValue())
+            return v if v > 0.2 else 5.0
+        except Exception:
+            return 5.0
+
+    def _update_auto_run_label(self):
+        mode = self._get_timing_mode()
+        if mode == 'half_to_top':
+            lbl = self._t('btn_auto_run_half_to_top')
+        elif mode == 'fixed_sec':
+            lbl = self._t('btn_auto_run_fixed_sec', sec=self._get_fixed_duration_sec())
+        else:
+            lbl = self._t('btn_auto_run_per_vial')
+        self.button_auto_run.SetLabel(lbl)
+
+    def _sync_timing_mode_ui(self):
+        mode = self._get_timing_mode()
+        is_per_vial = (mode == 'per_vial')
+        is_fixed = (mode == 'fixed_sec')
+        self.input_window.Enable(is_per_vial)
+        self.lbl_window.SetForegroundColour(Theme.TEXT_SECONDARY if is_per_vial else Theme.TEXT_MUTED)
+        self.lbl_fixed_sec.Show(is_fixed)
+        self.input_fixed_sec.Show(is_fixed)
+        self.input_fixed_sec.Enable(is_fixed)
+        self._update_auto_run_label()
+        if hasattr(self, '_action_card') and self._action_card is not None:
+            self._action_card.Layout()
+            if hasattr(self, '_left_col') and self._left_col is not None:
+                self._left_col.Layout()
+
+    def _on_timing_mode_changed(self, event):
+        self._sync_timing_mode_ui()
+
+    def _on_fixed_sec_edited(self, event):
+        if self._get_timing_mode() == 'fixed_sec':
+            self._update_auto_run_label()
+        event.Skip()
+
     def _sync_view_buttons(self):
         """Show/hide Back-to-ROI and Back-to-Results buttons cleanly based on cached state."""
         show_results_btn = (self._has_results and self._view_mode == 'roi')
@@ -1593,10 +1755,23 @@ class main_gui(wx.Frame):
             self.lbl_clip_range.SetLabel(self._t('tl_clip_range', s=0, e=0, n=0, dur=0.0))
             return
         cur_t = self.current_frame / fps
-        span = max(0, self.crop_n - self.crop_0)
-        dur = span / fps
         self.lbl_cur_frame.SetLabel(self._t('tl_cur_frame', f=self.current_frame, t=cur_t))
-        self.lbl_clip_range.SetLabel(self._t('tl_clip_range', s=self.crop_0, e=self.crop_n, n=span, dur=dur))
+        if (
+            self._view_mode == 'results'
+            and self._has_results
+            and self.detector.get_active_stop_frame() is not None
+        ):
+            s_f = int(self.detector.crop_0)
+            e_f = self._get_results_end_frame()
+            span = max(0, e_f - s_f)
+            dur = span / fps
+            t_mode = getattr(self.detector, 'timing_mode', 'per_vial')
+            tag = self._t('tl_tag_t50') if t_mode == 'half_to_top' else self._t('tl_tag_fixed')
+            self.lbl_clip_range.SetLabel(self._t('tl_analyzed_range', tag=tag, s=s_f, e=e_f, n=span, dur=dur))
+        else:
+            span = max(0, self.crop_n - self.crop_0)
+            dur = span / fps
+            self.lbl_clip_range.SetLabel(self._t('tl_clip_range', s=self.crop_0, e=self.crop_n, n=span, dur=dur))
         self.timeline_card.Layout()
 
     def _show_frame_for_current_mode(self, frame_idx):
@@ -1607,11 +1782,13 @@ class main_gui(wx.Frame):
         self.current_frame = idx
 
         if self._view_mode == 'results' and self._has_results and self._results_artists:
-            # Clamp to the tested clip range so every scrubbed frame shows real tracked detections!
+            # Clamp to the active analyzed window (truncated at stop frame for Mode 2/3)
             tested_start = int(self.detector.crop_0)
-            tested_end = tested_start + self.detector.clean_stack.shape[0] - 1
+            tested_end = self._get_results_end_frame() - 1
             clamped = max(tested_start, min(idx, tested_end))
             self.current_frame = clamped
+            if clamped != idx:
+                self.timeline.set_current_frame(clamped, notify=False)
             self.detector.update_results_check_frame(self._results_artists, clamped, lang=self.lang)
             self.canvas.draw_idle()
             self._update_timeline_readout()
@@ -1653,6 +1830,15 @@ class main_gui(wx.Frame):
             self.timeline.set_check_frame(cf)
         self._update_timeline_readout()
 
+    def _get_results_end_frame(self):
+        """Return exclusive upper frame bound for Results playback (truncated at stop frame for Mode 2/3)."""
+        lo = int(self.detector.crop_0)
+        full_hi = lo + self.detector.clean_stack.shape[0]
+        stop_rel = self.detector.get_active_stop_frame()
+        if stop_rel is not None:
+            return min(full_hi, lo + int(stop_rel) + 1)
+        return full_hi
+
     def _on_toggle_play(self, event):
         if self.detector is None or self._busy:
             return
@@ -1660,7 +1846,7 @@ class main_gui(wx.Frame):
             self._stop_playback()
         else:
             lo = int(self.detector.crop_0) if self._view_mode == 'results' else self.crop_0
-            hi = (lo + self.detector.clean_stack.shape[0]) if self._view_mode == 'results' else self.crop_n
+            hi = self._get_results_end_frame() if self._view_mode == 'results' else self.crop_n
             if self.current_frame < lo or self.current_frame >= hi - 1:
                 self.current_frame = lo
             self._playing = True
@@ -1679,7 +1865,7 @@ class main_gui(wx.Frame):
             self._stop_playback()
             return
         lo = int(self.detector.crop_0) if self._view_mode == 'results' else self.crop_0
-        hi = (lo + self.detector.clean_stack.shape[0]) if self._view_mode == 'results' else self.crop_n
+        hi = self._get_results_end_frame() if self._view_mode == 'results' else self.crop_n
         nxt = self.current_frame + 1
         if nxt >= hi:
             nxt = lo
@@ -1692,7 +1878,7 @@ class main_gui(wx.Frame):
         self._stop_playback()
         if self._view_mode == 'results' and self._has_results:
             lo = int(self.detector.crop_0)
-            hi = lo + self.detector.clean_stack.shape[0] - 1
+            hi = self._get_results_end_frame() - 1
             nxt = max(lo, min(hi, self.current_frame + delta))
         else:
             nxt = max(0, min(self.detector.n_frames - 1, self.current_frame + delta))
@@ -1732,7 +1918,15 @@ class main_gui(wx.Frame):
         if self.detector is None or not self.video_file or self._busy:
             return
         self._stop_playback()
-        default_name = '%s_trim_%d_%d.mp4' % (self.name, self.crop_0, self.crop_n)
+        if (
+            self._view_mode == 'results'
+            and self._has_results
+            and self.detector.get_active_stop_frame() is not None
+        ):
+            s_f, e_f = int(self.detector.crop_0), self._get_results_end_frame()
+        else:
+            s_f, e_f = self.crop_0, self.crop_n
+        default_name = '%s_trim_%d_%d.mp4' % (self.name, s_f, e_f)
         with wx.FileDialog(
             self, self._t('dlg_export_mp4'), self.folder or "", default_name,
             "MP4 Video (*.mp4)|*.mp4",
@@ -1743,7 +1937,6 @@ class main_gui(wx.Frame):
             out_path = dlg.GetPath()
 
         src_path = self.video_file
-        s_f, e_f = self.crop_0, self.crop_n
         fps = self._get_fps_value()
         self._set_busy(True, self._t('status_exporting', cur=0, tot=max(1, e_f - s_f)))
 
@@ -1918,6 +2111,9 @@ class main_gui(wx.Frame):
         for name, ctrl in self.bool_controls:
             variables.append('%s=%s' % (name, str(bool(ctrl.GetValue()))))
 
+        variables.append('timing_mode=%r' % self._get_timing_mode())
+        variables.append('fixed_duration_sec=%s' % self._get_fixed_duration_sec())
+
         ## Pass exact per-vial boxes when auto-detected and matching current vial count
         try:
             n_v = int(float(self.input_vials.GetValue()))
@@ -1944,6 +2140,7 @@ class main_gui(wx.Frame):
         self._roi_mode = True
         self._roi_bg = None
         self._results_artists = None
+        self.timeline.set_active_stop(None)
         self._sync_view_buttons()
 
         if frame_idx is not None:
@@ -2063,14 +2260,16 @@ class main_gui(wx.Frame):
         ry0, ry1 = min(self.y0, self.y1), max(self.y0, self.y1)
         h = max(1, ry1 - ry0)
         if self.auto_vial_boxes_abs:
-            for idx, (xl, xr) in enumerate(self.auto_vial_boxes_abs, start=1):
-                patch = Rectangle(
-                    (xl, ry0), max(1, xr - xl), h,
+            for idx, box in enumerate(self.auto_vial_boxes_abs, start=1):
+                xl_t, xr_t, xl_b, xr_b = unpack_vial_box(box)
+                verts = [(xl_t, ry0), (xr_t, ry0), (xr_b, ry1), (xl_b, ry1)]
+                patch = Polygon(
+                    verts, closed=True,
                     fill=False, ec='#10B981', lw=1.6, ls='--', zorder=4,
                 )
                 ax.add_patch(patch)
                 txt = ax.text(
-                    (xl + xr) / 2.0, ry0 + 12,
+                    (xl_t + xr_t) / 2.0, ry0 + 12,
                     'V%d' % idx,
                     ha='center', va='top', fontsize=8.0, fontweight='bold',
                     color='#FFFFFF', zorder=4,
@@ -2542,18 +2741,44 @@ class main_gui(wx.Frame):
             self._roi_handles_artist.set_animated(False)
         self._roi_bg = None
 
-        # Keep auto-detected green vial boxes synced on vertical resize (n/s) or move;
+        # Keep auto-detected green vial boxes (including slanted trapezoids) synced on vertical resize (n/s) or move;
         # clear them when user resizes horizontally or draws a fresh manual box.
         if orig_vials:
-            if mode in ('n', 's'):
-                self.auto_vial_boxes_abs = orig_vials
-                self.vial_boxes_rel = [[int(a - rx0), int(b - rx0)] for a, b in orig_vials]
+            W = self.detector.width
+            if mode in ('n', 's') and orig_rect is not None:
+                oy0, oy1 = orig_rect[1], orig_rect[3]
+                oh = float(max(1, oy1 - oy0))
+                t_top = (ry0 - oy0) / oh
+                t_bot = (ry1 - oy0) / oh
+                resliced = []
+                for box in orig_vials:
+                    xl_t, xr_t, xl_b, xr_b = unpack_vial_box(box)
+                    n_xlt = max(0, min(W - 1, int(round(xl_t + t_top * (xl_b - xl_t)))))
+                    n_xrt = max(n_xlt + 1, min(W, int(round(xr_t + t_top * (xr_b - xr_t)))))
+                    n_xlb = max(0, min(W - 1, int(round(xl_t + t_bot * (xl_b - xl_t)))))
+                    n_xrb = max(n_xlb + 1, min(W, int(round(xr_t + t_bot * (xr_b - xr_t)))))
+                    resliced.append((n_xlt, n_xrt, n_xlb, n_xrb))
+                self.auto_vial_boxes_abs = resliced
+                self.vial_boxes_rel = [
+                    [int(a - rx0), int(b - rx0), int(c - rx0), int(d - rx0)]
+                    for a, b, c, d in resliced
+                ]
             elif mode == 'move' and orig_rect is not None:
                 dx = rx0 - orig_rect[0]
-                W = self.detector.width
-                shifted = [(max(0, min(W - 1, a + dx)), max(1, min(W, b + dx))) for a, b in orig_vials]
+                shifted = []
+                for box in orig_vials:
+                    xl_t, xr_t, xl_b, xr_b = unpack_vial_box(box)
+                    shifted.append((
+                        max(0, min(W - 1, int(round(xl_t + dx)))),
+                        max(1, min(W, int(round(xr_t + dx)))),
+                        max(0, min(W - 1, int(round(xl_b + dx)))),
+                        max(1, min(W, int(round(xr_b + dx)))),
+                    ))
                 self.auto_vial_boxes_abs = shifted
-                self.vial_boxes_rel = [[int(a - rx0), int(b - rx0)] for a, b in shifted]
+                self.vial_boxes_rel = [
+                    [int(a - rx0), int(b - rx0), int(c - rx0), int(d - rx0)]
+                    for a, b, c, d in shifted
+                ]
             else:
                 self.auto_vial_boxes_abs = None
                 self.vial_boxes_rel = None
@@ -2631,8 +2856,13 @@ class main_gui(wx.Frame):
         self._sync_view_buttons()
 
         target_frame = use_frame if use_frame is not None else int(self.detector.check_frame)
-        self.current_frame = max(int(self.detector.crop_0),
-                                 min(target_frame, int(self.detector.crop_0) + self.detector.clean_stack.shape[0] - 1))
+        res_end_excl = self._get_results_end_frame()
+        if self.detector.get_active_stop_frame() is not None:
+            self.timeline.set_active_stop(res_end_excl)
+        else:
+            self.timeline.set_active_stop(None)
+        res_hi = res_end_excl - 1
+        self.current_frame = max(int(self.detector.crop_0), min(target_frame, res_hi))
         self.timeline.set_current_frame(self.current_frame, notify=False)
         self._update_timeline_readout()
 
@@ -2743,6 +2973,18 @@ class main_gui(wx.Frame):
             if name in vals:
                 ctrl.SetValue(bool(vals[name]))
 
+        if 'timing_mode' in vals:
+            tm_v = str(vals['timing_mode']).strip().lower()
+            if tm_v in ('half_to_top', 't50', 'first_to_top', 'half'):
+                self.choice_timing_mode.SetSelection(1)
+            elif tm_v in ('fixed_sec', 'fixed', 'fixed_time'):
+                self.choice_timing_mode.SetSelection(2)
+            else:
+                self.choice_timing_mode.SetSelection(0)
+        if 'fixed_duration_sec' in vals:
+            self.input_fixed_sec.ChangeValue(str(vals['fixed_duration_sec']))
+        self._sync_timing_mode_ui()
+
         self.timeline.set_fps(self._get_fps_value())
         if 'crop_0' in vals or 'crop_n' in vals:
             c0 = int(float(vals.get('crop_0', self.crop_0)))
@@ -2759,10 +3001,13 @@ class main_gui(wx.Frame):
 
         vb = vals.get('vial_boxes')
         if isinstance(vb, (list, tuple)) and len(vb) > 0:
-            self.vial_boxes_rel = [[int(b[0]), int(b[1])] for b in vb]
+            self.vial_boxes_rel = [list(unpack_vial_box(b)) for b in vb]
             try:
                 rx = int(float(self.input_x.GetValue()))
-                self.auto_vial_boxes_abs = [(rx + int(b[0]), rx + int(b[1])) for b in vb]
+                self.auto_vial_boxes_abs = [
+                    (rx + b[0], rx + b[1], rx + b[2], rx + b[3])
+                    for b in self.vial_boxes_rel
+                ]
             except Exception:
                 self.auto_vial_boxes_abs = None
         else:
@@ -2812,6 +3057,8 @@ class main_gui(wx.Frame):
             default_cfg=default_cfg,
             vial_width_cm=self._get_vial_width_cm(),
             spot_params=spot_params,
+            default_timing_mode=self._get_timing_mode(),
+            default_fixed_sec=self._get_fixed_duration_sec(),
             lang=self.lang,
         ) as dlg:
             dlg.ShowModal()

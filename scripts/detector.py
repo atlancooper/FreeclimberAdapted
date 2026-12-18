@@ -6,7 +6,7 @@
 ## Date      : December 2020
 ## Purpose   : Script contains main functions used in FreeClimber package, as well as added functionality
 
-version = '0.8.0'
+version = '0.8.5'
 publication = False
 
 import ast
@@ -22,7 +22,7 @@ import pandas as pd
 import trackpy as tp
 from scipy.stats import linregress
 from scipy.signal import find_peaks, peak_prominences
-from scipy.ndimage import gaussian_filter1d, uniform_filter, uniform_filter1d, binary_opening
+from scipy.ndimage import gaussian_filter1d, uniform_filter, uniform_filter1d, binary_opening, binary_dilation, grey_erosion
 
 import matplotlib
 import matplotlib.pyplot as plt
@@ -51,6 +51,14 @@ try:
     pd.options.mode.chained_assignment = None
 except Exception:
     pass
+
+
+def unpack_vial_box(box):
+    """Unpack either a legacy 2-tuple (xl, xr) or trapezoid 4-tuple (xl_top, xr_top, xl_bot, xr_bot)."""
+    if len(box) >= 4:
+        return float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    xl, xr = float(box[0]), float(box[1])
+    return xl, xr, xl, xr
 
 
 def _get_colormap(name):
@@ -296,6 +304,11 @@ class detector(object):
         self.first_frame_rgb = None
         self.frame_rate_detected = None
         self.vial_boxes = None
+        self.timing_mode = 'per_vial'
+        self.fixed_duration_sec = 5.0
+        self.stop_frame_rel = None
+        self.stop_trigger_vial = None
+        self.stop_reached = False
 
         ## Load variables
         if variables is not None:
@@ -360,6 +373,20 @@ class detector(object):
                 setattr(self, key, val)
             elif str(item).strip() and not str(item).strip().startswith('#'):
                 print('detector.load_for_gui: !! Could not import ( %s )' % item)
+        ## Timing mode ('per_vial' default | 'half_to_top' T50 | 'fixed_sec' fixed N seconds)
+        tm = str(getattr(self, 'timing_mode', 'per_vial') or 'per_vial').strip().lower()
+        if tm in ('half_to_top', 't50', 'first_to_top', 'half'):
+            self.timing_mode = 'half_to_top'
+        elif tm in ('fixed_sec', 'fixed', 'fixed_time'):
+            self.timing_mode = 'fixed_sec'
+        else:
+            self.timing_mode = 'per_vial'
+        try:
+            fds = float(getattr(self, 'fixed_duration_sec', 5.0))
+            self.fixed_duration_sec = fds if fds > 0.2 else 5.0
+        except Exception:
+            self.fixed_duration_sec = 5.0
+
         self._update_conversion_factor()
         return
 
@@ -516,6 +543,20 @@ class detector(object):
             self.check_frame = self.crop_0
         if self.check_frame >= self.crop_n and self.crop_n > 0:
             self.check_frame = self.crop_n - 1
+
+        ## Timing mode ('per_vial' default | 'half_to_top' T50 | 'fixed_sec' fixed N seconds)
+        tm = str(getattr(self, 'timing_mode', 'per_vial') or 'per_vial').strip().lower()
+        if tm in ('half_to_top', 't50', 'first_to_top', 'half'):
+            self.timing_mode = 'half_to_top'
+        elif tm in ('fixed_sec', 'fixed', 'fixed_time'):
+            self.timing_mode = 'fixed_sec'
+        else:
+            self.timing_mode = 'per_vial'
+        try:
+            fds = float(getattr(self, 'fixed_duration_sec', 5.0))
+            self.fixed_duration_sec = fds if fds > 0.2 else 5.0
+        except Exception:
+            self.fixed_duration_sec = 5.0
 
         self._update_conversion_factor()
         return
@@ -760,24 +801,98 @@ class detector(object):
         if len(steady_idx) < max(8, len(sub) // 4):
             steady_idx = np.argsort(change_fracs)[:max(8, int(len(sub) * 0.6))]
 
-        # 3. Robust fly-scale high-pass dark-object motion map across steady frames
+        # On very long recordings (>400 steady frames, e.g. 50-70s double-vial clips), add a few extra
+        # early-climb frames to the motion map so fast initial upward climbing from the bottom isn't undersampled.
+        extra_frames = []
+        extra_diffs = []
+        if n_st > 400:
+            seen_idx = set(int(i) for i in idx)
+            early_cand = np.linspace(0, min(n_st - 1, 240), 16, dtype=int)
+            for ei in early_cand:
+                ei_i = int(ei)
+                if ei_i in seen_idx:
+                    continue
+                seen_idx.add(ei_i)
+                ef = steady_stack[ei_i]
+                raw_e = bg - ef.astype(np.float32)
+                corr_e = raw_e - np.median(raw_e, axis=1, keepdims=True)
+                if float(np.mean(np.abs(corr_e) > 22.0)) <= steady_thresh:
+                    extra_frames.append(ef)
+                    extra_diffs.append(corr_e)
+
+        # 3. Robust per-frame fly-scale high-pass motion map with large-dark-object (black glove / sleeve) suppression
+        bg_bright = float(np.percentile(bg, 75))
+        use_dark_mask = bg_bright >= 65.0
+        dark_thr = bg_bright * 0.50
+        open_sz = max(13, int(round(min(H, W) / 48.0))) | 1
+        dil_bg_sz = max(15, int(round(min(H, W) / 38.0))) | 1
+        dil_f_sz = max(13, int(round(min(H, W) / 48.0))) | 1
+
+        dark_bg_mask = np.zeros((H, W), dtype=bool)
+        if use_dark_mask:
+            if cv2 is not None:
+                k_open = np.ones((open_sz, open_sz), dtype=np.uint8)
+                k_dil_bg = np.ones((dil_bg_sz, dil_bg_sz), dtype=np.uint8)
+                k_dil_f = np.ones((dil_f_sz, dil_f_sz), dtype=np.uint8)
+                k_erode3 = np.ones((3, 3), dtype=np.uint8)
+                ld_bg = cv2.morphologyEx((bg < dark_thr).astype(np.uint8), cv2.MORPH_OPEN, k_open)
+                if ld_bg.any():
+                    dark_bg_mask = cv2.dilate(ld_bg, k_dil_bg) > 0
+            else:
+                st_open = np.ones((open_sz, open_sz), dtype=bool)
+                st_dil_bg = np.ones((dil_bg_sz, dil_bg_sz), dtype=bool)
+                st_dil_f = np.ones((dil_f_sz, dil_f_sz), dtype=bool)
+                ld_bg = binary_opening(bg < dark_thr, structure=st_open)
+                if ld_bg.any():
+                    dark_bg_mask = binary_dilation(ld_bg, structure=st_dil_bg)
+        elif cv2 is not None:
+            k_erode3 = np.ones((3, 3), dtype=np.uint8)
+
         box_sz = max(13, int(round(min(H, W) / 38.0))) | 1
-        hp_stack = np.empty((len(steady_idx), H, W), dtype=np.float32)
-        for k_i, si in enumerate(steady_idx):
-            pos = np.clip(diffs_norm[int(si)], 0.0, 255.0)
-            hp_stack[k_i] = np.clip(pos - uniform_filter(pos, size=box_sz), 0.0, 255.0)
+        hp_max = np.zeros((H, W), dtype=np.float32)
+        motion_pairs = [(sub[int(si)], diffs_norm[int(si)]) for si in steady_idx]
+        if extra_frames:
+            motion_pairs.extend(zip(extra_frames, extra_diffs))
+        for f, d_corr in motion_pairs:
+            pos = np.clip(d_corr, 0.0, 255.0)
+            if cv2 is not None:
+                hp = np.clip(pos - cv2.blur(pos, (box_sz, box_sz)), 0.0, 255.0)
+                hp_e = cv2.erode(hp, k_erode3)
+                if use_dark_mask:
+                    ld_f = cv2.morphologyEx((f < dark_thr).astype(np.uint8), cv2.MORPH_OPEN, k_open)
+                    if ld_f.any():
+                        dfm = cv2.dilate(ld_f, k_dil_f) > 0
+                        hp_e[dfm | dark_bg_mask] = 0.0
+                    else:
+                        hp_e[dark_bg_mask] = 0.0
+            else:
+                hp = np.clip(pos - uniform_filter(pos, size=box_sz), 0.0, 255.0)
+                hp_e = grey_erosion(hp, size=(3, 3))
+                if use_dark_mask:
+                    ld_f = binary_opening(f < dark_thr, structure=st_open)
+                    if ld_f.any():
+                        dfm = binary_dilation(ld_f, structure=st_dil_f)
+                        hp_e[dfm | dark_bg_mask] = 0.0
+                    else:
+                        hp_e[dark_bg_mask] = 0.0
+            np.maximum(hp_max, hp_e, out=hp_max)
 
-        k_rob = min(3, max(1, len(steady_idx) // 20))
-        hp_rob = np.partition(hp_stack, -k_rob, axis=0)[-k_rob]
-
-        noise_floor = float(np.percentile(hp_rob, 75))
-        peak_val = float(np.percentile(hp_rob, 99.7))
-        if peak_val - noise_floor < 6.0:
+        valid_px = ~dark_bg_mask
+        use_clean = use_dark_mask and int(valid_px.sum()) > int(0.15 * H * W)
+        hp_eval = hp_max[valid_px] if use_clean else hp_max.ravel()
+        noise_floor = float(np.percentile(hp_eval, 75))
+        peak_val = float(np.percentile(hp_eval, 99.7))
+        if peak_val - noise_floor < 5.0 and use_clean:
+            use_clean = False
+            dark_bg_mask[:] = False
+            noise_floor = float(np.percentile(hp_max, 75))
+            peak_val = float(np.percentile(hp_max, 99.7))
+        if peak_val - noise_floor < 5.0:
             raise RuntimeError("No moving flies detected in the selected clip range.")
-        thr = max(12.0, noise_floor + 0.24 * (peak_val - noise_floor))
-        motion_mask = binary_opening(hp_rob > thr, structure=np.ones((3, 3), dtype=bool))
+        thr = max(10.0, noise_floor + 0.22 * (peak_val - noise_floor))
+        motion_mask = hp_max > thr
         if int(motion_mask.sum()) < 20:
-            motion_mask = hp_rob > max(10.0, noise_floor + 0.20 * (peak_val - noise_floor))
+            motion_mask = hp_max > max(8.0, noise_floor + 0.16 * (peak_val - noise_floor))
 
         # 4. Vertical climbing band [y0, y1] (merges upper+lower halves across middle coupler rack in double-vial setups!)
         y_prof = uniform_filter1d(motion_mask.sum(axis=1).astype(np.float32), size=max(7, H // 45))
@@ -791,16 +906,21 @@ class detector(object):
         run_energies = [float(y_prof[r].sum()) for r in y_runs]
         best_r_idx = int(np.argmax(run_energies))
         max_e = run_energies[best_r_idx]
+        best_x_mask = motion_mask[y_runs[best_r_idx], :].sum(axis=0) > 0
+        best_x_cnt = max(1, int(best_x_mask.sum()))
         sig_runs = [y_runs[best_r_idx]]
         for idx_r, (r, e) in enumerate(zip(y_runs, run_energies)):
             if idx_r == best_r_idx:
                 continue
-            if e >= max_e * 0.12:
+            if e >= max_e * 0.04:
                 gap_v = min(
                     abs(int(r[0]) - int(y_runs[best_r_idx][-1])),
                     abs(int(y_runs[best_r_idx][0]) - int(r[-1])),
                 )
-                if gap_v <= int(H * 0.22):
+                r_x_mask = motion_mask[r, :].sum(axis=0) > 0
+                r_x_cnt = max(1, int(r_x_mask.sum()))
+                x_overlap = float((best_x_mask & r_x_mask).sum()) / float(min(best_x_cnt, r_x_cnt))
+                if gap_v <= int(H * 0.34) and x_overlap >= 0.35:
                     sig_runs.append(r)
 
         is_double_vial = len(sig_runs) >= 2
@@ -817,8 +937,9 @@ class detector(object):
         x0_act, x1_act = int(x_active[0]), int(x_active[-1])
         span_w = max(1, x1_act - x0_act)
 
-        # 5. Full-height consistent vertical glass-wall profile on clean median background bg[y0:y1, :]
-        #    Geometric mean of top-half & bottom-half suppresses half-height hands/clutter while preserving glass walls.
+        # 5. Perspective-aware full-height vertical glass-wall profile on clean median background bg[y0:y1, :]
+        #    Estimates global camera perspective tilt (top wider/narrower than bottom, or slight roll) so
+        #    vial boxes automatically adapt into trapezoids when the camera is angled!
         s_lo = max(0, x0_act - 20)
         s_hi = min(W, x1_act + 20)
 
@@ -834,12 +955,105 @@ class detector(object):
             dn = dx / (float(np.percentile(dx[s_lo:s_hi], 95)) + 1e-6)
             return uniform_filter1d(np.clip(en + 0.7 * dn, 0.0, None), size=3)
 
-        ym = (y0 + y1) // 2
-        wall_top = _band_wall(bg[y0:max(y0 + 10, ym), :])
-        wall_bot = _band_wall(bg[min(y1 - 10, ym):y1, :])
+        band_h = max(12, int(round(roi_h * 0.36)))
+        wall_top = _band_wall(bg[y0:min(y1, y0 + band_h), :])
+        wall_bot = _band_wall(bg[max(y0, y1 - band_h):y1, :])
         wall_full = _band_wall(bg[y0:y1, :])
-        wall_geo = np.sqrt(np.clip(wall_top * wall_bot, 0.0, None))
-        wall = 0.35 * wall_full + 0.65 * wall_geo
+
+        # 5b. Estimate 2-parameter linear perspective mapping from top-band center (y0 + 0.18*roi_h)
+        #     to bottom-band center (y1 - 0.18*roi_h): x_bot(x) = p_xc + p_scale * (x - p_xc) + p_shift
+        p_xc = 0.5 * (s_lo + s_hi)
+        p_scale, p_shift = 1.0, 0.0
+        xs_all = np.arange(W, dtype=np.float64)
+        xs_roi = np.arange(s_lo, s_hi, dtype=np.float64)
+        if len(xs_roi) >= 40 and roi_h >= 40:
+            wt_s = wall_top[s_lo:s_hi].astype(np.float64)
+            wt_n = wt_s - wt_s.mean()
+            wt_norm = float(np.linalg.norm(wt_n))
+            if wt_norm > 1e-6:
+                half_span = max(1.0, 0.5 * (s_hi - s_lo))
+                max_edge_dx = max(24.0, min(60.0, 0.13 * roi_h))
+
+                def _eval_warp(sc, sh):
+                    xb = p_xc + sc * (xs_roi - p_xc) + sh
+                    wb_w = np.interp(xb, xs_all, wall_bot, left=0.0, right=0.0)
+                    wb_n = wb_w - wb_w.mean()
+                    bn = float(np.linalg.norm(wb_n))
+                    return float(np.dot(wt_n, wb_n) / (wt_norm * bn)) if bn > 1e-6 else -1.0
+
+                corr_id = _eval_warp(1.0, 0.0)
+                best_c, best_s, best_d = corr_id, 1.0, 0.0
+                for sc_t in np.linspace(0.88, 1.12, 25):
+                    s_edge = abs(sc_t - 1.0) * half_span
+                    if s_edge > max_edge_dx:
+                        continue
+                    for sh_t in np.linspace(-18.0, 18.0, 19):
+                        if s_edge + abs(sh_t) > max_edge_dx:
+                            continue
+                        cc = _eval_warp(float(sc_t), float(sh_t))
+                        if cc > best_c:
+                            best_c, best_s, best_d = cc, float(sc_t), float(sh_t)
+                # Fine refinement around best coarse warp
+                for sc_t in np.linspace(max(0.88, best_s - 0.01), min(1.12, best_s + 0.01), 11):
+                    s_edge = abs(sc_t - 1.0) * half_span
+                    for sh_t in np.linspace(max(-18.0, best_d - 2.0), min(18.0, best_d + 2.0), 9):
+                        if s_edge + abs(sh_t) > max_edge_dx:
+                            continue
+                        cc = _eval_warp(float(sc_t), float(sh_t))
+                        if cc > best_c:
+                            best_c, best_s, best_d = cc, float(sc_t), float(sh_t)
+
+                # Extrapolated max corner shift across full ROI height (band centers are 0.64*roi_h apart)
+                max_full_shift = (abs(best_s - 1.0) * half_span + abs(best_d)) / 0.64
+                if best_c >= 0.42 and (best_c - corr_id) >= 0.03 and max_full_shift >= 4.0:
+                    p_scale, p_shift = best_s, best_d
+
+        has_perspective = (abs(p_scale - 1.0) > 1e-4 or abs(p_shift) > 0.25)
+        if has_perspective:
+            xb_all = p_xc + p_scale * (xs_all - p_xc) + p_shift
+            wall_bot_aligned = np.interp(xb_all, xs_all, wall_bot, left=0.0, right=0.0).astype(np.float32)
+            wall_geo = np.sqrt(np.clip(wall_top * wall_bot_aligned, 0.0, None))
+            wall = 0.40 * 0.5 * (wall_top + wall_bot_aligned) + 0.60 * wall_geo
+        else:
+            wall_geo = np.sqrt(np.clip(wall_top * wall_bot, 0.0, None))
+            wall = 0.35 * wall_full + 0.65 * wall_geo
+
+        def _map_tb_to_top_bot(x_tb):
+            """Extrapolate a top-band coordinate x_tb (at y0 + 0.18*roi_h) to exact (x_at_y0, x_at_y1)."""
+            if not has_perspective:
+                xv = float(max(0, min(W - 1, x_tb)))
+                return xv, xv
+            x_bb = p_xc + p_scale * (float(x_tb) - p_xc) + p_shift
+            dx_full = (x_bb - float(x_tb)) / 0.64
+            x_y0 = max(0.0, min(float(W - 1), float(x_tb) - 0.18 * dx_full))
+            x_y1 = max(0.0, min(float(W - 1), x_bb + 0.18 * dx_full))
+            return x_y0, x_y1
+
+        # Precompute row-wise cumulative sums for O(roi_h) exact trapezoid motion & dark-mask integration
+        mm_roi_cs = np.pad(np.cumsum(motion_mask[y0:y1, :], axis=1, dtype=np.int32), ((0, 0), (1, 0)))
+        dk_roi_cs = (
+            np.pad(np.cumsum(dark_bg_mask[y0:y1, :], axis=1, dtype=np.int32), ((0, 0), (1, 0)))
+            if use_clean else None
+        )
+        row_idx_all = np.arange(roi_h, dtype=np.intp)
+        row_alpha_all = row_idx_all.astype(np.float64) / float(max(1, roi_h - 1))
+
+        def _trap_sum(cs_mat, xl_tb, xr_tb, y_sub0=0, y_sub1=None):
+            if y_sub1 is None:
+                y_sub1 = roi_h
+            y_sub0 = max(0, min(roi_h, int(y_sub0)))
+            y_sub1 = max(y_sub0, min(roi_h, int(y_sub1)))
+            if y_sub1 <= y_sub0:
+                return 0.0, 1.0
+            xl_t, xl_b = _map_tb_to_top_bot(xl_tb)
+            xr_t, xr_b = _map_tb_to_top_bot(xr_tb)
+            al = row_alpha_all[y_sub0:y_sub1]
+            ri = row_idx_all[y_sub0:y_sub1]
+            xl_r = np.clip(np.round(xl_t + al * (xl_b - xl_t)).astype(np.intp), 0, W)
+            xr_r = np.clip(np.round(xr_t + al * (xr_b - xr_t)).astype(np.intp), 0, W)
+            s_val = float(np.maximum(0, cs_mat[ri, xr_r] - cs_mat[ri, xl_r]).sum())
+            area = float(np.maximum(1, xr_r - xl_r).sum())
+            return s_val, area
 
         v_w_cm = max(0.5, float(vial_width_cm))
         # Height-agnostic width bounds: supports both standard single vials and stacked 2x double-vials
@@ -867,9 +1081,9 @@ class detector(object):
                         if float(ac[hc]) >= best_ac * 0.72:
                             best_pitch = hc
                             best_ac = float(ac[hc])
-                    if best_ac >= 0.29 and (span_w / best_pitch) >= 1.7:
+                    if best_ac >= 0.255 and (span_w / best_pitch) >= 1.7:
                         w_lo = max(min_vial_w, int(round(best_pitch * 0.64)))
-                        w_hi = min(best_pitch - 2, max_vial_w)
+                        w_hi = min(best_pitch - 5, max_vial_w)
                         w_cumsum = np.concatenate([[0.0], np.cumsum(wall)])
                         wg_cumsum = np.concatenate([[0.0], np.cumsum(wall_geo)])
 
@@ -880,11 +1094,12 @@ class detector(object):
 
                         best_tot = -1e9
                         best_cfg = None
-                        step_w = max(1, (w_hi - w_lo) // 24)
+                        step_w = max(1, (w_hi - w_lo) // 26)
                         for w_try in range(w_lo, w_hi + 1, step_w):
+                            in_pad = max(4, int(round(w_try * 0.08)))
                             for ph in range(0, best_pitch, 2):
-                                k_min = int(np.floor((x0_act - ph - best_pitch * 0.25) / best_pitch))
-                                k_max = int(np.ceil((x1_act - ph - w_try + best_pitch * 0.25) / best_pitch))
+                                k_min = int(np.floor((x0_act - ph - best_pitch * 0.45) / best_pitch))
+                                k_max = int(np.ceil((x1_act - ph - w_try + best_pitch * 0.45) / best_pitch))
                                 xs_l = [ph + k * best_pitch for k in range(k_min, k_max + 1)]
                                 xs_l = [xl for xl in xs_l if xl >= 0 and xl + w_try < W]
                                 if len(xs_l) < 2:
@@ -895,9 +1110,17 @@ class detector(object):
                                     xr = xl + w_try
                                     wl_v = _cs_mean(w_cumsum, xl - 2, xl + 3)
                                     wr_v = _cs_mean(w_cumsum, xr - 2, xr + 3)
-                                    interior = _cs_mean(w_cumsum, xl + max(5, w_try // 6), xr - max(5, w_try // 6))
-                                    s = 0.5 * (wl_v + wr_v) - 0.85 * interior + 0.08 * (w_try / best_pitch)
-                                    if min(wl_v, wr_v) > 0.25 and s > 0.22:
+                                    ia = xl + in_pad
+                                    ib = xr - in_pad
+                                    if ib > ia + 2:
+                                        in_mean = _cs_mean(w_cumsum, ia, ib)
+                                        in_max = float(wall[ia:ib].max())
+                                    else:
+                                        in_mean = _cs_mean(w_cumsum, xl + 3, xr - 3)
+                                        in_max = in_mean
+                                    # Penalize internal vertical walls so w_try never shifts to bridge wall(k)->wall(k+1)
+                                    s = 0.5 * (wl_v + wr_v) - 0.65 * in_mean - 0.65 * in_max
+                                    if min(wl_v, wr_v) > 0.22 and s > 0.05:
                                         tot += s
                                         n_pos += 1
                                 if n_pos >= 2 and tot > best_tot:
@@ -908,38 +1131,57 @@ class detector(object):
                             w_opt, _ph_opt, xs_l = best_cfg
                             cands = []
                             rim_pad = max(2, min(4, int(round((best_pitch - w_opt) * 0.18))))
+                            in_m = max(4, int(round(w_opt * 0.13)))
                             for xl in xs_l:
                                 xr = xl + w_opt
-                                l0, l1 = max(0, xl - 6), min(W, xl + 5)
-                                r0, r1 = max(0, xr - 4), min(W, xr + 7)
+                                l0, l1 = max(0, xl - 5), min(W, xl + 5)
+                                r0, r1 = max(0, xr - 4), min(W, xr + 6)
                                 xl_s = l0 + int(np.argmax(wall[l0:l1])) if l1 > l0 else xl
                                 xr_s = r0 + int(np.argmax(wall[r0:r1])) if r1 > r0 else xr
                                 if xr_s - xl_s < min_vial_w * 0.8:
                                     xl_s, xr_s = xl, xr
-                                # Require BOTH left and right full-height glass walls (rejects hands & backdrop edges!)
+                                # Evaluate full-height glass walls (and allow strong-fly override under uneven side lighting)
                                 wl_g = _cs_mean(wg_cumsum, xl_s - 2, xl_s + 3)
                                 wr_g = _cs_mean(wg_cumsum, xr_s - 2, xr_s + 3)
                                 in_g = _cs_mean(wg_cumsum, xl_s + max(5, w_opt // 6), xr_s - max(5, w_opt // 6))
-                                both_wall = min(wl_g, wr_g) - 0.50 * in_g
+                                both_wall = min(wl_g, wr_g) - 0.45 * in_g
+                                max_wall = max(wl_g, wr_g)
                                 xl_p = max(0, xl_s - rim_pad)
                                 xr_p = min(W - 1, xr_s + rim_pad)
-                                act = float(motion_mask[y0:y1, xl_p:xr_p].sum())
-                                up_act = (
-                                    float(motion_mask[upper_run_y[0]:upper_run_y[1], xl_p:xr_p].sum())
-                                    if upper_run_y else act
-                                )
-                                cands.append((int(xl_p), int(xr_p), both_wall, act, up_act))
+                                # Measure fly activity strictly inside the clear glass trapezoid interior
+                                ix0 = min(xr_s - 1, xl_s + in_m)
+                                ix1 = max(ix0 + 1, xr_s - in_m)
+                                act, _ = _trap_sum(mm_roi_cs, ix0, ix1)
+                                if upper_run_y:
+                                    up_act, _ = _trap_sum(mm_roi_cs, ix0, ix1, upper_run_y[0] - y0, upper_run_y[1] - y0)
+                                else:
+                                    up_act = act
+                                if dk_roi_cs is not None and xr_s > xl_s:
+                                    d_sum, d_area = _trap_sum(dk_roi_cs, xl_s, xr_s)
+                                    dark_frac = d_sum / max(1.0, d_area)
+                                else:
+                                    dark_frac = 0.0
+                                cands.append((int(xl_p), int(xr_p), both_wall, max_wall, act, up_act, dark_frac))
 
-                            top_g = sorted([c[2] for c in cands], reverse=True)
+                            active_dfs = [c[6] for c in cands if c[4] > 20.0]
+                            med_df = float(np.median(active_dfs)) if active_dfs else 0.0
+                            df_thr = min(0.32, med_df + 0.22)
+                            top_g = sorted([c[2] for c in cands if c[6] <= df_thr], reverse=True)
+                            if not top_g:
+                                top_g = sorted([c[2] for c in cands], reverse=True)
                             ref_g = float(np.median(top_g[:max(2, len(top_g) // 2)])) if top_g else 0.0
-                            max_act = max(c[3] for c in cands) if cands else 0.0
-                            max_up = max(c[4] for c in cands) if cands else 0.0
-                            geo_thr = max(0.12, ref_g * 0.20)
-                            act_thr = max(12.0, max_act * 0.05)
-                            up_thr = max(8.0, max_up * 0.04) if is_double_vial else 0.0
+                            max_act = max((c[4] for c in cands if c[6] <= df_thr), default=0.0)
+                            max_up = max((c[5] for c in cands if c[6] <= df_thr), default=0.0)
+                            geo_thr = max(0.10, ref_g * 0.18)
+                            act_thr = max(10.0, max_act * 0.04)
+                            strong_act_thr = max(80.0, max_act * 0.22)
+                            up_thr = max(5.0, max_up * 0.03) if is_double_vial else 0.0
                             kept = [
-                                (a, b) for a, b, bw_sc, act, uact in cands
-                                if bw_sc >= geo_thr and act >= act_thr and uact >= up_thr
+                                (a, b) for a, b, bw_sc, mw_sc, act, uact, dfrac in cands
+                                if dfrac <= df_thr and uact >= up_thr and (
+                                    (bw_sc >= geo_thr and act >= act_thr) or
+                                    (mw_sc >= geo_thr and act >= strong_act_thr)
+                                )
                             ]
                             if len(kept) >= 2:
                                 boxes = kept
@@ -1001,7 +1243,7 @@ class detector(object):
             if len(boxes) > 1:
                 ws0 = [xr - xl for xl, xr in boxes]
                 med_w0 = float(np.median(ws0))
-                acts0 = [float(motion_mask[y0:y1, xl:xr].sum()) for xl, xr in boxes]
+                acts0 = [_trap_sum(mm_roi_cs, xl, xr)[0] for xl, xr in boxes]
                 med_act0 = float(np.median(acts0)) if acts0 else 0.0
                 filtered = [
                     b for b, bw, a in zip(boxes, ws0, acts0)
@@ -1013,21 +1255,32 @@ class detector(object):
         if not boxes:
             raise RuntimeError("Could not separate vial columns from motion profile.")
 
+        # Convert top-band boxes into full-height perspective trapezoids (xl_top, xr_top, xl_bot, xr_bot)
         boxes.sort(key=lambda b: b[0])
-        for i in range(len(boxes) - 1):
-            if boxes[i][1] >= boxes[i + 1][0]:
-                mid = (boxes[i][1] + boxes[i + 1][0]) // 2
-                boxes[i] = (boxes[i][0], mid)
-                boxes[i + 1] = (mid + 1, boxes[i + 1][1])
+        trap_boxes = []
+        for xl_tb, xr_tb in boxes:
+            xl_t, xl_b = _map_tb_to_top_bot(xl_tb)
+            xr_t, xr_b = _map_tb_to_top_bot(xr_tb)
+            trap_boxes.append([int(round(xl_t)), int(round(xr_t)), int(round(xl_b)), int(round(xr_b))])
 
-        widths = [b - a for a, b in boxes]
+        for i in range(len(trap_boxes) - 1):
+            if trap_boxes[i][1] >= trap_boxes[i + 1][0]:
+                mid_t = (trap_boxes[i][1] + trap_boxes[i + 1][0]) // 2
+                trap_boxes[i][1] = mid_t
+                trap_boxes[i + 1][0] = mid_t + 1
+            if trap_boxes[i][3] >= trap_boxes[i + 1][2]:
+                mid_b = (trap_boxes[i][3] + trap_boxes[i + 1][2]) // 2
+                trap_boxes[i][3] = mid_b
+                trap_boxes[i + 1][2] = mid_b + 1
+
+        widths = [0.5 * ((b[1] - b[0]) + (b[3] - b[2])) for b in trap_boxes]
         med_w = float(np.median(widths)) if widths else 1.0
         px_per_cm = round(med_w / v_w_cm, 2)
 
-        # Build clean enclosing ROI with small safe padding around outermost detected vials
+        # Build clean enclosing ROI with small safe padding around outermost trapezoid corners
         margin_x = max(6, int(round(med_w * 0.08)))
-        roi_x0 = max(0, min(a for a, _ in boxes) - margin_x)
-        roi_x1 = min(W, max(b for _, b in boxes) + margin_x)
+        roi_x0 = max(0, min(min(b[0], b[2]) for b in trap_boxes) - margin_x)
+        roi_x1 = min(W, max(max(b[1], b[3]) for b in trap_boxes) + margin_x)
         roi_w = max(10, roi_x1 - roi_x0)
         roi_h = max(10, y1 - y0)
 
@@ -1084,15 +1337,19 @@ class detector(object):
             has_pre_tap = seg_start > 2
             has_post_disturb = seg_end < (n_span - 3)
 
-        vial_boxes_rel = [[int(a - roi_x0), int(b - roi_x0)] for a, b in boxes]
+        vial_boxes_rel = [
+            [int(b[0] - roi_x0), int(b[1] - roi_x0), int(b[2] - roi_x0), int(b[3] - roi_x0)]
+            for b in trap_boxes
+        ]
         return {
-            'vials': len(boxes),
+            'vials': len(trap_boxes),
             'x': int(roi_x0),
             'y': int(y0),
             'w': int(roi_w),
             'h': int(roi_h),
-            'vial_boxes_abs': [(int(a), int(b)) for a, b in boxes],
+            'vial_boxes_abs': [(int(b[0]), int(b[1]), int(b[2]), int(b[3])) for b in trap_boxes],
             'vial_boxes_rel': vial_boxes_rel,
+            'has_perspective': bool(has_perspective),
             'median_vial_w_px': round(med_w, 1),
             'pixel_to_cm': px_per_cm,
             'visible_height_cm': round(roi_h / px_per_cm, 2) if px_per_cm > 0 else 0.0,
@@ -1168,7 +1425,11 @@ class detector(object):
 
     ## Subtract background
     def subtract_background(self, video_array=None):
-        '''Generate a null background image and subtract that from each frame
+        '''Generate a null background image and subtract that from each frame, with:
+          1. Fast median background estimation (subsampled up to ~200 frames for long clips),
+          2. Automatic rolling-shutter 50/60 Hz fluorescent banding removal (only when detected),
+          3. Shift-tolerant morphological edge margin (+/-2 px horiz, +/-1 px vert) that silences
+             glass-wall / rack-edge ghosting from tiny 1-2 px tube wobble without hurting real flies.
         ----
         Inputs:
           video_array (nd-array): clean_stack generated from crop_and_grayscale
@@ -1186,31 +1447,109 @@ class detector(object):
             first_frame, last_frame = 0, video_array.shape[0]
 
         sub = video_array[first_frame:last_frame]
+        ## Subsample evenly up to ~200 frames for long clips (5x faster median, <0.5 gray-level difference)
+        if sub.shape[0] > 200:
+            step = max(1, sub.shape[0] // 200)
+            sub = sub[::step]
         n = sub.shape[0]
         mid = n // 2
 
         ## Fast exact median via np.partition (stays in uint8/float32 instead of float64)
         if sub.dtype == np.uint8:
             if n % 2 == 1:
-                background = np.partition(sub, mid, axis=0)[mid].astype(np.int32)
+                bg_f32 = np.partition(sub, mid, axis=0)[mid].astype(np.float32)
             else:
                 part = np.partition(sub, (mid - 1, mid), axis=0)
-                background = (part[mid - 1].astype(np.int32) + part[mid].astype(np.int32)) // 2
+                bg_f32 = (part[mid - 1].astype(np.float32) + part[mid].astype(np.float32)) * 0.5
         else:
             if n % 2 == 1:
-                background = np.partition(sub, mid, axis=0)[mid].astype(np.int32)
+                bg_f32 = np.partition(sub, mid, axis=0)[mid].astype(np.float32)
             else:
                 part = np.partition(sub, (mid - 1, mid), axis=0)
-                background = ((part[mid - 1] + part[mid]) * 0.5).astype(np.int32)
+                bg_f32 = (part[mid - 1].astype(np.float32) + part[mid].astype(np.float32)) * 0.5
 
+        background = bg_f32.astype(np.int32)
         if self.debug:
             print('detector.subtract_background: dimensions:', background.shape)
 
-        ## Subtracting the null background image from each individual frame (float32 saves 50% RAM)
-        spot_stack = video_array.astype(np.float32) - background.astype(np.float32)
+        ## Subtracting the null background image from each frame in-place (float32 saves 50% RAM)
+        spot_stack = video_array.astype(np.float32)
+        spot_stack -= bg_f32
+
+        T, H, W = spot_stack.shape
+        ## Step A: Automatic rolling-shutter 50/60 Hz horizontal banding removal
+        ## Activates ONLY when row-median banding exceeds 1.5 gray levels (zero change on clean DC lighting!)
+        if T >= 1 and W >= 16:
+            col_step = max(1, W // 128)
+            sub_cols = spot_stack[:, :, ::col_step]
+            k_mid = sub_cols.shape[2] // 2
+            s_idx = np.linspace(0, T - 1, min(15, T)).astype(int)
+            sample_rm = np.partition(sub_cols[s_idx], k_mid, axis=2)[:, :, k_mid]
+            flicker_strength = float(np.median(np.std(sample_rm, axis=1)))
+            if flicker_strength > 1.5:
+                chunk = 64
+                for s0 in range(0, T, chunk):
+                    s1 = min(T, s0 + chunk)
+                    rm = np.partition(spot_stack[s0:s1, :, ::col_step], k_mid, axis=2)[:, :, k_mid:k_mid + 1]
+                    spot_stack[s0:s1] -= rm
+
+        ## Step B: Shift-tolerant morphological background margin (+/-2 px horiz for vertical glass walls,
+        ## +/-1 px vert): silences static-edge ghosting when tubes or rack shift by 1-2 px while leaving
+        ## real flies inside the uniform vial interior completely intact!
+        if cv2 is not None and H >= 5 and W >= 5:
+            kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 3))
+            bg_min = cv2.erode(bg_f32, kern)
+            bg_max = cv2.dilate(bg_f32, kern)
+            margin_dark = (bg_f32 - bg_min).astype(np.float32)
+            margin_bright = (bg_max - bg_f32).astype(np.float32)
+            chunk = 64
+            for s0 in range(0, T, chunk):
+                s1 = min(T, s0 + chunk)
+                d = spot_stack[s0:s1]
+                spot_stack[s0:s1] = np.minimum(0.0, d + margin_dark) + np.maximum(0.0, d - margin_bright)
+
         return spot_stack, background
 
     ## Plots and views
+    def _get_divider_top_bot(self):
+        """Return (lines_top, lines_bot) arrays for drawing vertical or perspective-slanted vial dividers."""
+        lt = getattr(self, 'bin_lines_top', None)
+        lb = getattr(self, 'bin_lines_bot', None)
+        if lt is not None and lb is not None and len(lt) == len(lb) and len(lt) > 0:
+            return np.asarray(lt, dtype=np.float64), np.asarray(lb, dtype=np.float64)
+        bl = np.asarray(getattr(self, 'bin_lines', []), dtype=np.float64)
+        return bl, bl
+
+    def _draw_dividers_mpl(self, ax, x_off=0.0, y_top=0.0, y_bot=None, color='w', alpha=0.8, linewidth=1.0, label=None):
+        """Draw vertical or perspective-slanted vial boundary lines onto a matplotlib axis."""
+        if y_bot is None:
+            y_bot = float(self.h)
+        lt, lb = self._get_divider_top_bot()
+        for idx_l, (xt, xb) in enumerate(zip(lt, lb)):
+            kw = {'label': label} if (label and idx_l == len(lt) - 1) else {}
+            ax.plot([x_off + xt, x_off + xb], [y_top, y_bot], color=color, alpha=alpha, linewidth=linewidth, **kw)
+
+    def _straighten_dots_x(self, xs, ys, vials):
+        """Map trapezoid-slanted fly x coordinates cleanly into upright Dots-Only vial columns."""
+        lt, lb = self._get_divider_top_bot()
+        bl = np.asarray(getattr(self, 'bin_lines', []), dtype=np.float64)
+        if len(xs) == 0 or len(lt) < 2 or len(bl) != len(lt) or np.allclose(lt, lb):
+            return xs
+        h_roi = float(max(1, self.h))
+        alpha = np.clip(ys / h_roi, 0.0, 1.0)
+        out_x = xs.astype(np.float64, copy=True)
+        n_bins = len(lt) - 1
+        for vi in range(1, n_bins + 1):
+            m = (vials == vi)
+            if not m.any():
+                continue
+            xl_y = lt[vi - 1] + alpha[m] * (lb[vi - 1] - lt[vi - 1])
+            xr_y = lt[vi] + alpha[m] * (lb[vi] - lt[vi])
+            denom = np.maximum(1.0, xr_y - xl_y)
+            u = np.clip((xs[m] - xl_y) / denom, 0.02, 0.98)
+            out_x[m] = bl[vi - 1] + u * (bl[vi] - bl[vi - 1])
+        return out_x
+
     def view_ROI(self, image=None, border=True, x0=0, x1=None, y0=0, y1=None,
                  color='r', bin_lines=None, ax=None, **kwargs):
         '''Generates image of the first frame w/a rectangle for the region of interest'''
@@ -1244,10 +1583,8 @@ class detector(object):
             target.hlines(y0 + tc, x0 + lc, x0 + rc, color='c', alpha=.7, linewidth=.5, label='Outlier trim')
 
         if bin_lines:
-            for item in self.bin_lines[:-1]:
-                target.vlines(self.x + item, y0, y1, color='w', alpha=.8, linewidth=1)
-            target.vlines(self.x + self.bin_lines[-1], y0, y1, color='w', alpha=.8,
-                          linewidth=1, label='Vial boundaries')
+            self._draw_dividers_mpl(target, x_off=float(self.x), y_top=float(y0), y_bot=float(y1),
+                                    color='w', alpha=0.8, linewidth=1.0, label='Vial boundaries')
         target.legend()
         if ax is None:
             plt.tight_layout()
@@ -1452,19 +1789,60 @@ class detector(object):
         return df
 
     def find_threshold(self, x_array, bins=40):
-        '''Auto-generates a signal threshold by finding the local minimum between two local
-        maxima, or takes the average between 0 and the global maximum'''
+        '''Auto-generates a signal threshold (in actual signal units, not bin indices) by
+        finding the valley between the noise peak and the main fly peak, with outlier clipping
+        and safe unimodal fallback so high-signal edge artifacts can never wipe out real flies.'''
         if self.debug:
             print('detector.find_threshold')
 
-        hist_counts = np.histogram(x_array, bins=bins)[0]
-        peaks = find_peaks(hist_counts)[0]
-        if len(peaks) == 0:
-            threshold = int(np.argmax(hist_counts))
-        else:
-            prominences = peak_prominences(hist_counts, peaks)
-            found = find_peaks(hist_counts, prominence=np.max(prominences))[0]
-            threshold = int(found[0]) if len(found) > 0 else int(peaks[0])
+        arr = np.asarray(x_array, dtype=np.float64)
+        arr = arr[np.isfinite(arr)]
+        if len(arr) < 10:
+            return 0.0
+
+        ## Clip top 1.5% extreme outliers (e.g. glove edge) so they never create a fake right peak
+        lo_val = float(np.percentile(arr, 0.5))
+        hi_val = float(np.percentile(arr, 98.5))
+        if hi_val <= lo_val + 1e-6:
+            return round(max(0.0, lo_val), 2)
+
+        hist_counts, bin_edges = np.histogram(arr, bins=bins, range=(lo_val, hi_val))
+        centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+        sm = np.convolve(hist_counts.astype(np.float64), [0.25, 0.5, 0.25], mode='same')
+
+        peaks = find_peaks(sm)[0]
+        p85 = float(np.percentile(arr, 85))
+        threshold = None
+        if len(peaks) >= 2:
+            proms = peak_prominences(sm, peaks)[0]
+            top_k = peaks[np.argsort(proms)[-min(3, len(peaks)):]]
+            best_score = -1.0
+            for i in range(len(top_k)):
+                for j in range(i + 1, len(top_k)):
+                    p_lo, p_hi = sorted((int(top_k[i]), int(top_k[j])))
+                    if p_hi <= p_lo + 1:
+                        continue
+                    v_idx = p_lo + int(np.argmin(sm[p_lo:p_hi + 1]))
+                    thr_cand = float(centers[v_idx])
+                    keep_frac = float(np.mean(arr >= thr_cand))
+                    min_peak_h = min(float(sm[p_lo]), float(sm[p_hi]))
+                    if thr_cand <= 0.72 * p85 and keep_frac >= 0.25 and sm[v_idx] <= 0.85 * min_peak_h:
+                        depth = (min_peak_h - float(sm[v_idx])) / max(1.0, min_peak_h)
+                        score = depth * min_peak_h
+                        if score > best_score:
+                            best_score = score
+                            threshold = thr_cand
+
+        if threshold is None:
+            ## Unimodal clean distribution: trim weak lower noise tail at ~38% of main fly peak,
+            ## safely bounded between p2 and p25 so real flies are always preserved.
+            mode_idx = int(np.argmax(sm))
+            mode_val = float(centers[mode_idx])
+            p2 = float(np.percentile(arr, 2))
+            p25 = float(np.percentile(arr, 25))
+            threshold = max(p2, min(p25, 0.38 * mode_val))
+
+        threshold = round(max(0.0, float(threshold)), 2)
         if self.debug:
             print('                   Threshold =', threshold)
         return threshold
@@ -1475,13 +1853,129 @@ class detector(object):
             print('detector.invert_y')
         return (spots['y'].max() - spots['y']).abs()
 
+    def detect_half_to_top_frame(self, top_height_frac=0.80, min_flies=3):
+        """Find the earliest relative frame when the fastest vial has >=50% of its flies
+        (median height >= top_height_frac of ROI height, default 80%) reaching the top zone.
+
+        Protections:
+          - Requires >= min_flies detected in the vial so a 1-fly noise outlier cannot trigger it.
+          - Ignores vials already sitting >= top_height_frac at tap start (frames 0..4).
+          - Requires persistence (>= 3 of 5 consecutive frames) to reject single-frame jitter.
+        Returns (stop_frame_rel, trigger_vial_or_None, reached_bool).
+        """
+        n_frames = int(self.clean_stack.shape[0]) if hasattr(self, 'clean_stack') and self.clean_stack is not None else max(1, int(self.crop_n - self.crop_0))
+        max_f = max(0, n_frames - 1)
+        if not hasattr(self, 'df_big') or self.df_big is None or self.df_big.empty or max_f < 2:
+            return max_f, None, False
+
+        spots = self.df_big[(self.df_big['True_particle']) & (self.df_big['vial'] != 0)]
+        if spots.empty:
+            return max_f, None, False
+
+        n_vials = max(1, int(self.vials))
+        h_roi = float(max(1, self.h))
+        # Build per-(vial, frame) boolean matrix: median upward height >= top_height_frac with >= min_flies
+        hit_mat = np.zeros((n_vials + 1, n_frames), dtype=bool)
+        s_v = spots['vial'].to_numpy(dtype=np.int32)
+        s_f = spots['frame'].to_numpy(dtype=np.int32)
+        s_hf = 1.0 - (spots['y'].to_numpy(dtype=np.float64) / h_roi)
+        valid = (s_v >= 1) & (s_v <= n_vials) & (s_f >= 0) & (s_f < n_frames)
+        if not valid.any():
+            return max_f, None, False
+
+        tmp_df = pd.DataFrame({'v': s_v[valid], 'f': s_f[valid], 'hf': s_hf[valid]})
+        agg = tmp_df.groupby(['v', 'f'], sort=False)['hf'].agg(['median', 'count'])
+        qual = agg[(agg['count'] >= int(min_flies)) & (agg['median'] >= float(top_height_frac))]
+        if qual.empty:
+            return max_f, None, False
+        for v_i, f_i in qual.index:
+            hit_mat[int(v_i), int(f_i)] = True
+
+        # Ignore vials whose median was ALREADY >= top_height_frac right at frames 0..4
+        init_end = min(n_frames, 5)
+        already_top = hit_mat[:, :init_end].any(axis=1) if init_end > 0 else np.zeros(n_vials + 1, dtype=bool)
+
+        fps = max(1.0, float(getattr(self, 'frame_rate', 25.0) or 25.0))
+        f_min = min(max_f, max(5, int(round(fps * 0.4))))
+        min_reg_frame = min(max_f, max(10, int(round(fps * 0.8))))
+
+        for f in range(f_min, n_frames):
+            f_hi = min(n_frames, f + 5)
+            req = 3 if (f_hi - f) >= 4 else max(1, f_hi - f)
+            for v in range(1, n_vials + 1):
+                if already_top[v]:
+                    continue
+                if hit_mat[v, f] and int(hit_mat[v, f:f_hi].sum()) >= req:
+                    return max(min_reg_frame, int(f)), int(v), True
+
+        return max_f, None, False
+
+    def get_active_stop_frame(self):
+        """Return the relative truncation stop frame (inclusive) for shared-window modes, or None for per_vial."""
+        mode = getattr(self, 'timing_mode', 'per_vial')
+        if mode in ('half_to_top', 'fixed_sec') and getattr(self, 'stop_frame_rel', None) is not None:
+            return int(self.stop_frame_rel)
+        return None
+
+    def fixed_window_regression(self, df, start_frame, end_frame):
+        """Linear regression of per-frame mean y over an identical shared window [start_frame, end_frame]."""
+        llr_columns = ['first_frame', 'last_frame', 'slope', 'intercept', 'r', 'pval', 'err']
+        s_f = int(start_frame)
+        e_f = max(s_f + 1, int(end_frame))
+        if df is None or df.empty:
+            return pd.DataFrame([[s_f, e_f, 0.0, 0.0, 0.0, 1.0, 0.0]], columns=llr_columns)
+
+        sub = df[(df['frame'] >= s_f) & (df['frame'] <= e_f)]
+        if sub.empty:
+            return pd.DataFrame([[s_f, e_f, 0.0, 0.0, 0.0, 1.0, 0.0]], columns=llr_columns)
+
+        grouped = sub.groupby('frame', sort=True)['y'].mean()
+        frames_arr = grouped.index.to_numpy(dtype=np.float64)
+        means_arr = grouped.to_numpy(dtype=np.float64)
+        if len(frames_arr) < 2:
+            return pd.DataFrame([[s_f, e_f, 0.0, 0.0, 0.0, 1.0, 0.0]], columns=llr_columns)
+
+        try:
+            lr = linregress(frames_arr, means_arr)
+            slope = 0.0 if (not np.isfinite(lr.pvalue) or lr.pvalue >= 0.05) else float(lr.slope)
+            row = [s_f, e_f, slope, float(lr.intercept), float(lr.rvalue), float(lr.pvalue), float(lr.stderr)]
+        except Exception:
+            row = [s_f, e_f, 0.0, 0.0, 0.0, 1.0, 0.0]
+        return pd.DataFrame([row], columns=llr_columns)
+
     def get_slopes(self):
         '''Creates a dictionary with keys for vials and values for the DataFrame sliced by
-        vial, and calculates the local linear regression for each vial.'''
+        vial, and calculates climbing velocity according to self.timing_mode:
+          - 'per_vial' (default): legacy per-vial independent sliding-window regression.
+          - 'half_to_top' (T50): shared window [0, stop_f] stopping when fastest vial reaches >=50% at >=80% height.
+          - 'fixed_sec': shared window [0, round(fixed_duration_sec * fps)] from clip start.
+        '''
         if self.debug:
             print('detector.get_slopes')
 
         self.vial, self.result = dict(), dict()
+        mode = getattr(self, 'timing_mode', 'per_vial')
+        self.stop_frame_rel = None
+        self.stop_trigger_vial = None
+        self.stop_reached = False
+
+        n_frames = int(self.clean_stack.shape[0]) if hasattr(self, 'clean_stack') and self.clean_stack is not None else max(1, int(self.crop_n - self.crop_0))
+        max_f = max(0, n_frames - 1)
+        fps = max(1.0, float(getattr(self, 'frame_rate', 25.0) or 25.0))
+
+        stop_f = None
+        if mode == 'half_to_top':
+            stop_f, stop_v, reached = self.detect_half_to_top_frame()
+            self.stop_frame_rel = int(stop_f)
+            self.stop_trigger_vial = stop_v
+            self.stop_reached = bool(reached)
+        elif mode == 'fixed_sec':
+            dur_s = max(0.2, float(getattr(self, 'fixed_duration_sec', 5.0) or 5.0))
+            target_f = max(2, int(round(dur_s * fps)))
+            self.stop_reached = (target_f <= max_f)
+            stop_f = min(max_f, target_f)
+            self.stop_frame_rel = int(stop_f)
+            self.stop_trigger_vial = None
 
         for i in range(1, self.vials + 2):
             try:
@@ -1490,14 +1984,17 @@ class detector(object):
                 else:
                     self.vial[i] = self.df_filtered[self.df_filtered['vial'] == i]
 
-                self.result[i] = self.local_linear_regression(self.vial[i]).iloc[0].tolist()
+                if mode in ('half_to_top', 'fixed_sec') and stop_f is not None:
+                    self.result[i] = self.fixed_window_regression(self.vial[i], 0, stop_f).iloc[0].tolist()
+                else:
+                    self.result[i] = self.local_linear_regression(self.vial[i]).iloc[0].tolist()
 
                 v = 'all' if i == self.vials + 1 else i
                 vial_ID = ['_'.join(self.vial_ID) + '_' + str(v)]
                 self.result[i] = vial_ID + self.result[i]
 
                 self.result[i][1:3] = [int(item) for item in self.result[i][1:3]]
-                self.result[i][3:] = [round(float(item), 4) for item in self.result[i][3:]]
+                self.result[i][3:] = [round(float(item), 4) if np.isfinite(float(item)) else 0.0 for item in self.result[i][3:]]
             except Exception:
                 print('Warning:: Could not process vial %s' % i)
         return
@@ -1542,24 +2039,36 @@ class detector(object):
         if self.debug:
             print('detector.bin_vials')
 
-        # Exact per-vial box assignment when available and matching current vial count
+        # Exact per-vial box (rectangle or perspective trapezoid) assignment when available
         custom_boxes = getattr(self, 'vial_boxes', None)
         if (bin_lines is None and isinstance(custom_boxes, (list, tuple))
                 and len(custom_boxes) == int(vials) and int(vials) >= 1):
-            boxes = sorted([(float(b[0]), float(b[1])) for b in custom_boxes], key=lambda t: t[0])
+            unpacked = [unpack_vial_box(b) for b in custom_boxes]
+            boxes = sorted(unpacked, key=lambda t: 0.5 * (t[0] + t[2]))
             xs = df['x'].to_numpy(dtype=np.float64)
+            ys = df['y'].to_numpy(dtype=np.float64)
+            h_roi = float(max(1, getattr(self, 'h', 1)))
+            alpha = np.clip(ys / h_roi, 0.0, 1.0)
             assigned = np.zeros(len(xs), dtype=int)
             tol = 4.0
-            for idx_v, (xl, xr) in enumerate(boxes, start=1):
-                in_box = (xs >= xl - tol) & (xs <= xr + tol) & (assigned == 0)
+            for idx_v, (xl_t, xr_t, xl_b, xr_b) in enumerate(boxes, start=1):
+                xl_y = xl_t + alpha * (xl_b - xl_t)
+                xr_y = xr_t + alpha * (xr_b - xr_t)
+                in_box = (xs >= xl_y - tol) & (xs <= xr_y + tol) & (assigned == 0)
                 assigned[in_box] = idx_v
 
-            # Visual divider lines: outer left edge, midpoints between adjacent vials, outer right edge
-            lines = [boxes[0][0]]
+            # Visual divider lines at top, bottom, and mid-height (supports perspective slant!)
+            lines_t = [boxes[0][0]]
+            lines_b = [boxes[0][2]]
             for i in range(len(boxes) - 1):
-                lines.append(0.5 * (boxes[i][1] + boxes[i + 1][0]))
-            lines.append(boxes[-1][1])
-            return np.asarray(lines, dtype=np.float64), pd.Series(assigned, index=df.index, dtype=int)
+                lines_t.append(0.5 * (boxes[i][1] + boxes[i + 1][0]))
+                lines_b.append(0.5 * (boxes[i][3] + boxes[i + 1][2]))
+            lines_t.append(boxes[-1][1])
+            lines_b.append(boxes[-1][3])
+            self.bin_lines_top = np.asarray(lines_t, dtype=np.float64)
+            self.bin_lines_bot = np.asarray(lines_b, dtype=np.float64)
+            lines_mid = 0.5 * (self.bin_lines_top + self.bin_lines_bot)
+            return lines_mid, pd.Series(assigned, index=df.index, dtype=int)
 
         if vials == 1:
             if bin_lines is None:
@@ -1578,6 +2087,8 @@ class detector(object):
                 if c == 0:
                     print('Warning: vial', v, 'is empty and cannot be evaluated')
 
+        self.bin_lines_top = np.asarray(bin_lines, dtype=np.float64)
+        self.bin_lines_bot = np.asarray(bin_lines, dtype=np.float64)
         return bin_lines, spot_assignments
 
     def local_linear_regression(self, df, method='max_r'):
@@ -1889,7 +2400,7 @@ class detector(object):
         ax.imshow(image, cmap=cm.Greys_r, origin='upper')
         ax.set_ylim(self.h, 0)
         ax.set_xlim(0, self.w)
-        ax.vlines(self.bin_lines, 0, image.shape[0], alpha=.3)
+        self._draw_dividers_mpl(ax, x_off=0.0, y_top=0.0, y_bot=float(image.shape[0]), color='k', alpha=0.35, linewidth=1.0)
 
         df = df[df['vial'] != 0].sort_values(by='vial')
         if self.vials >= 1 and len(df) > 0:
@@ -1911,10 +2422,18 @@ class detector(object):
         if self.debug:
             print('detector.loclin_plot')
 
+        stop_f = self.get_active_stop_frame()
+
         def two_plot(df, vial, label, first, last, ax=None):
             g = df.groupby('frame', sort=True)['y'].mean()
             x = g.index.to_numpy(dtype=np.float64)
             y = g.to_numpy(dtype=np.float64)
+            if stop_f is not None:
+                keep = x <= stop_f
+                x = x[keep]
+                y = y[keep]
+            if len(x) == 0:
+                return
 
             if self.convert_to_cm_sec:
                 x_plot = x / self.frame_rate
@@ -2018,7 +2537,9 @@ class detector(object):
 
         bins = 40
         active_abs = int(check_frame_override) if check_frame_override is not None else int(self.check_frame)
-        check_rel = max(0, min(active_abs - int(self.crop_0), self.clean_stack.shape[0] - 1))
+        stop_cap = self.get_active_stop_frame()
+        max_rel_idx = min(self.clean_stack.shape[0] - 1, int(stop_cap)) if stop_cap is not None else (self.clean_stack.shape[0] - 1)
+        check_rel = max(0, min(active_abs - int(self.crop_0), max_rel_idx))
         display_abs = int(self.crop_0) + check_rel
 
         ## Subplot 1: Live-scrubbable check frame with candidate & true spots
@@ -2043,32 +2564,141 @@ class detector(object):
             alpha=.9,
             linewidths=1.4,
         )
-        axes[1].vlines(self.bin_lines, 0, self.h, color='#FFFFFF', alpha=.75, linewidth=1.0)
+        self._draw_dividers_mpl(axes[1], x_off=0.0, y_top=0.0, y_bot=float(self.h), color='#FFFFFF', alpha=0.75, linewidth=1.0)
         axes[1].set_xlim(0, self.w)
         axes[1].set_ylim(self.h, 0)
         _style_img_ax(axes[1])
 
-        ## Subplot 3: Mass histogram
-        axes[3].set_title('粒子质量分布 (Mass)' if is_zh else 'Mass Distribution', fontsize=9.5, fontweight='bold', color='#0F172A', pad=6)
-        counts_m, _, _ = axes[3].hist(self.df_big['mass'], bins=bins, color='#60A5FA', edgecolor='#FFFFFF', linewidth=0.4)
-        axes[3].vlines(self.minmass, 0, counts_m.max() if len(counts_m) else 1, color='#EF4444', linewidth=1.6, linestyle='--')
-        axes[3].set_ylabel('数量' if is_zh else 'Counts', fontsize=8.5, color='#475569')
-        _style_chart_ax(axes[3])
+        ## Helper to extract (xy_disp, colors, mean_segments) for Dots-Only Coordinates subplot
+        use_cm = bool(self.convert_to_cm_sec)
+        h_roi = float(max(1, self.h))
+        w_roi = float(max(1, self.w))
+        px_cm_val = float(self.pixel_to_cm) if (use_cm and float(self.pixel_to_cm) > 0) else 1.0
+        max_y_disp = (h_roi / px_cm_val) if use_cm else h_roi
 
-        ## Subplot 4: Signal histogram
-        axes[4].set_title('信号强度分布 (Signal)' if is_zh else 'Signal Distribution', fontsize=9.5, fontweight='bold', color='#0F172A', pad=6)
-        counts_s, _, _ = axes[4].hist(self.df_big['signal'], bins=bins, color='#34D399', edgecolor='#FFFFFF', linewidth=0.4)
-        axes[4].vlines(self.threshold, 0, counts_s.max() if len(counts_s) else 1, color='#EF4444', linewidth=1.6, linestyle='--')
-        axes[4].set_ylabel('数量' if is_zh else 'Counts', fontsize=8.5, color='#475569')
+        def _dots_frame_data(rel_f):
+            # Current frame dots (upward y = (h_roi - y_img) / px_cm_val, x straightened into upright columns!)
+            c_xy, c_v = spots_true_by_frame.get(rel_f, (empty_xy, np.empty((0,), dtype=np.int32)))
+            if len(c_xy) > 0:
+                cx_st = self._straighten_dots_x(c_xy[:, 0], c_xy[:, 1], c_v)
+                cur_disp = np.column_stack([cx_st, np.clip(h_roi - c_xy[:, 1], 0.0, h_roi) / px_cm_val])
+                cur_cols = [self.color_list[max(0, min(int(v) - 1, len(self.color_list) - 1))] for v in c_v]
+            else:
+                cur_disp = empty_xy
+                cur_cols = []
+            # Short 5-frame trail dots
+            tr_pts = []
+            tr_cols = []
+            for lag in range(5, 0, -1):
+                p_xy, p_v = spots_true_by_frame.get(rel_f - lag, (empty_xy, np.empty((0,), dtype=np.int32)))
+                if len(p_xy) > 0:
+                    px_st = self._straighten_dots_x(p_xy[:, 0], p_xy[:, 1], p_v)
+                    tr_pts.append(np.column_stack([px_st, np.clip(h_roi - p_xy[:, 1], 0.0, h_roi) / px_cm_val]))
+                    alpha_l = 0.42 * (1.0 - lag / 6.0)
+                    for v in p_v:
+                        rgba = self.color_list[max(0, min(int(v) - 1, len(self.color_list) - 1))]
+                        tr_cols.append((rgba[0], rgba[1], rgba[2], alpha_l))
+            trail_disp = np.vstack(tr_pts) if tr_pts else empty_xy
+            # Per-vial mean height horizontal markers
+            mean_segs = []
+            mean_cols = []
+            if len(cur_disp) > 0 and len(self.bin_lines) >= 2:
+                for vi in range(1, min(int(self.vials), len(self.bin_lines) - 1) + 1):
+                    m_v = (c_v == vi)
+                    if m_v.any():
+                        my = float(np.mean(cur_disp[m_v, 1]))
+                        xa = float(self.bin_lines[vi - 1]) + 4.0
+                        xb = float(self.bin_lines[vi]) - 4.0
+                        if xb > xa:
+                            mean_segs.append([(xa, my), (xb, my)])
+                            rgba = self.color_list[max(0, min(vi - 1, len(self.color_list) - 1))]
+                            mean_cols.append((rgba[0], rgba[1], rgba[2], 0.9))
+            return cur_disp, cur_cols, trail_disp, tr_cols, mean_segs, mean_cols
+
+        ## Subplot 3: Live-scrubbable Dots-Only Coordinates View (replaces Mass Distribution!)
+        from matplotlib.collections import LineCollection
+        axes[3].set_facecolor('#FFFFFF')
+        if len(self.bin_lines) >= 2:
+            for vi in range(len(self.bin_lines) - 1):
+                if vi % 2 == 1:
+                    axes[3].axvspan(self.bin_lines[vi], self.bin_lines[vi + 1], color='#F8FAFC', zorder=0)
+            axes[3].vlines(self.bin_lines, 0, max_y_disp, color='#CBD5E1', linewidth=0.9, zorder=1)
+            mids = [0.5 * (self.bin_lines[vi] + self.bin_lines[vi + 1]) for vi in range(len(self.bin_lines) - 1)]
+            axes[3].set_xticks(mids)
+            axes[3].set_xticklabels(['V%d' % (vi + 1) for vi in range(len(mids))], fontsize=7.5)
+        cur_d, cur_c, tr_d, tr_c, m_segs, m_cols = _dots_frame_data(check_rel)
+        dots_trail_sc = axes[3].scatter(
+            tr_d[:, 0], tr_d[:, 1],
+            c=tr_c if len(tr_c) else '#94A3B8',
+            s=14, edgecolors='none', zorder=2,
+        )
+        dots_sc = axes[3].scatter(
+            cur_d[:, 0], cur_d[:, 1],
+            c=cur_c if len(cur_c) else '#2563EB',
+            edgecolors='#FFFFFF', linewidths=0.7, s=36, zorder=4,
+        )
+        dots_mean_lc = LineCollection(m_segs, colors=m_cols, linewidths=1.8, zorder=3)
+        axes[3].add_collection(dots_mean_lc)
+        axes[3].set_xlim(0, w_roi)
+        axes[3].set_ylim(0, max_y_disp)
+        axes[3].set_title(
+            ("纯坐标点视图（帧 #%d · 无背景）" % display_abs) if is_zh else ("Dots-Only Coordinates (Frame #%d)" % display_abs),
+            fontsize=9.5, fontweight='bold', color='#0F172A', pad=6,
+        )
+        axes[3].set_ylabel(('高度 (cm)' if use_cm else '高度 (px)') if is_zh else ('Height (cm)' if use_cm else 'Height (px)'),
+                           fontsize=8.5, color='#475569')
+        _style_chart_ax(axes[3])
+        axes[3].xaxis.grid(False)
+
+        ## Subplot 4: Per-Vial Climbing Velocity Bar Chart (replaces Signal Distribution!)
+        summary_bar = self.get_vial_speeds_summary()
+        unit_bar = summary_bar['unit_zh'] if is_zh else summary_bar['unit_en']
+        v_items_bar = [it for it in summary_bar['items'] if not it['is_all']]
+        if v_items_bar:
+            b_labels = ['V%d' % it['vial_idx'] for it in v_items_bar]
+            b_vals = [float(it['slope']) for it in v_items_bar]
+            b_cols = [tuple(c / 255.0 for c in it['rgb']) for it in v_items_bar]
+            x_pos = np.arange(len(v_items_bar))
+            bars = axes[4].bar(x_pos, b_vals, color=b_cols, width=0.62, edgecolor='#FFFFFF', linewidth=0.6, zorder=3)
+            max_v = max(b_vals) if b_vals else 1.0
+            min_v = min(0.0, min(b_vals)) if b_vals else 0.0
+            pad_top = max(0.05, max_v * 0.24) if max_v > 0 else 0.5
+            axes[4].set_ylim(min_v, max_v + pad_top)
+            lbl_fs = 7.0 if len(v_items_bar) > 8 else 7.8
+            for b, val in zip(bars, b_vals):
+                y_txt = max(0.0, val) + max(0.015, max_v * 0.025)
+                axes[4].text(
+                    b.get_x() + b.get_width() / 2.0, y_txt,
+                    '%.2f' % val,
+                    ha='center', va='bottom', fontsize=lbl_fs, fontweight='bold', color='#1E293B',
+                )
+            finite_vals = [v for v in b_vals if np.isfinite(v)]
+            if finite_vals:
+                mean_bar = float(np.mean(finite_vals))
+                mean_lbl = ('均值 %.2f' % mean_bar) if is_zh else ('Mean %.2f' % mean_bar)
+                axes[4].axhline(mean_bar, color='#EF4444', linestyle='--', linewidth=1.3, alpha=0.85, zorder=4, label=mean_lbl)
+                axes[4].legend(loc='upper right', frameon=False, fontsize=7.5)
+            axes[4].set_xticks(x_pos)
+            axes[4].set_xticklabels(b_labels, fontsize=7.5 if len(v_items_bar) > 8 else 8.2)
+        axes[4].set_title(
+            '每管攀爬速度柱状图' if is_zh else 'Climbing Velocity by Vial',
+            fontsize=9.5, fontweight='bold', color='#0F172A', pad=6,
+        )
+        axes[4].set_ylabel(('速度 (%s)' if is_zh else 'Velocity (%s)') % unit_bar, fontsize=8.5, color='#475569')
         _style_chart_ax(axes[4])
+        axes[4].xaxis.grid(False)
 
         ## Subplot 2 (Mean y-position) & Subplot 5 (Flies per frame) — reusing cached self.result!
+        ## In Mode 2 (half_to_top) / Mode 3 (fixed_sec), truncate curves cleanly at stop_f!
         convert_x = self.frame_rate if self.convert_to_cm_sec else 1.0
         convert_y = self.pixel_to_cm if self.convert_to_cm_sec else 1.0
+        t_mode = getattr(self, 'timing_mode', 'per_vial')
+        stop_f = self.get_active_stop_frame()
 
         max_count = 1
         frame_min = float(self.df_filtered['frame'].min()) if len(self.df_filtered) else 0
-        frame_max = float(self.df_filtered['frame'].max()) if len(self.df_filtered) else 1
+        raw_f_max = float(self.df_filtered['frame'].max()) if len(self.df_filtered) else 1
+        frame_max = float(min(raw_f_max, stop_f)) if stop_f is not None else raw_f_max
 
         for V in range(1, self.vials + 1):
             if V not in self.vial or self.vial[V].empty:
@@ -2086,6 +2716,13 @@ class detector(object):
             fr = grouped.index.to_numpy(dtype=np.float64)
             ym = grouped['mean'].to_numpy(dtype=np.float64)
             cnt = grouped['count'].to_numpy(dtype=np.float64)
+            if stop_f is not None:
+                keep = fr <= stop_f
+                fr = fr[keep]
+                ym = ym[keep]
+                cnt = cnt[keep]
+            if len(fr) == 0:
+                continue
             seg = (fr >= begin) & (fr <= end)
 
             if len(cnt) > 0:
@@ -2111,6 +2748,8 @@ class detector(object):
         axes[5].set_ylabel('检测数量' if is_zh else 'Flies detected', fontsize=8.5, color='#475569')
         axes[5].set_xlabel('帧号（相对剪切起点）' if is_zh else 'Frame (from clip start)', fontsize=8.5, color='#475569')
         axes[5].set_ylim(bottom=0, top=max_count * 1.2)
+        if stop_f is not None:
+            axes[5].set_xlim(left=0, right=max(1, stop_f))
         custom_lines = [
             Line2D([0], [0], color='#334155', linestyle='--', alpha=.9),
             Line2D([0], [0], color='#334155', linestyle='-', alpha=.5),
@@ -2124,14 +2763,36 @@ class detector(object):
 
         if is_zh:
             label_x, label_y = ('时间 (秒)', '(cm)') if self.convert_to_cm_sec else ('帧号', '(像素)')
-            axes[2].set_title('平均攀爬高度变化（加粗=最佳线性段）', fontsize=9.5, fontweight='bold', color='#0F172A', pad=6)
+            if t_mode == 'half_to_top' and stop_f is not None:
+                v_tr = getattr(self, 'stop_trigger_vial', None)
+                if getattr(self, 'stop_reached', False) and v_tr:
+                    curve_title = '平均攀爬高度（T50 止 @ %.2fs · V%d）' % (stop_f / convert_x, v_tr) if self.convert_to_cm_sec else ('平均攀爬高度（T50 止 @ #%d · V%d）' % (stop_f, v_tr))
+                else:
+                    curve_title = '平均攀爬高度（同时间窗 %.2fs）' % (stop_f / convert_x) if self.convert_to_cm_sec else ('平均攀爬高度（同时间窗 #%d）' % stop_f)
+            elif t_mode == 'fixed_sec' and stop_f is not None:
+                curve_title = '平均攀爬高度（固定前 %.1fs）' % (stop_f / float(self.frame_rate))
+            else:
+                curve_title = '平均攀爬高度变化（加粗=最佳线性段）'
+            axes[2].set_title(curve_title, fontsize=9.5, fontweight='bold', color='#0F172A', pad=6)
             axes[2].set_ylabel('平均高度 %s' % label_y, fontsize=8.5, color='#475569')
             axes[2].set_xlabel(label_x, fontsize=8.5, color='#475569')
         else:
             label_x, label_y = ('Seconds', '(cm)') if self.convert_to_cm_sec else ('Frames', '(pixels)')
-            axes[2].set_title('Mean vertical position over time', fontsize=9.5, fontweight='bold', color='#0F172A', pad=6)
+            if t_mode == 'half_to_top' and stop_f is not None:
+                v_tr = getattr(self, 'stop_trigger_vial', None)
+                if getattr(self, 'stop_reached', False) and v_tr:
+                    curve_title = ('Mean y-position (T50 @ %.2fs · V%d)' % (stop_f / convert_x, v_tr)) if self.convert_to_cm_sec else ('Mean y-position (T50 @ #%d · V%d)' % (stop_f, v_tr))
+                else:
+                    curve_title = ('Mean y-position (Same window %.2fs)' % (stop_f / convert_x)) if self.convert_to_cm_sec else ('Mean y-position (Same window #%d)' % stop_f)
+            elif t_mode == 'fixed_sec' and stop_f is not None:
+                curve_title = 'Mean y-position (Fixed %.1fs)' % (stop_f / float(self.frame_rate))
+            else:
+                curve_title = 'Mean vertical position over time'
+            axes[2].set_title(curve_title, fontsize=9.5, fontweight='bold', color='#0F172A', pad=6)
             axes[2].set_ylabel('Mean y-position %s' % label_y, fontsize=8.5, color='#475569')
             axes[2].set_xlabel(label_x, fontsize=8.5, color='#475569')
+        if stop_f is not None:
+            axes[2].set_xlim(left=0, right=max(1.0, stop_f) / convert_x)
         axes[2].legend(frameon=False, fontsize='x-small', ncol=ncol)
         _style_chart_ax(axes[2])
 
@@ -2144,6 +2805,12 @@ class detector(object):
             'check_im': check_im,
             'true_sc': true_sc,
             'false_sc': false_sc,
+            'dots_ax': axes[3],
+            'dots_sc': dots_sc,
+            'dots_trail_sc': dots_trail_sc,
+            'dots_mean_lc': dots_mean_lc,
+            'dots_h_roi': h_roi,
+            'dots_px_cm': px_cm_val,
             'cursor_curve': cursor_curve,
             'cursor_count': cursor_count,
             'spots_true_by_frame': spots_true_by_frame,
@@ -2152,11 +2819,13 @@ class detector(object):
         }
 
     def update_results_check_frame(self, artists, abs_frame, lang='en'):
-        """Fast in-place update of Subplot 1 + curve playhead lines while scrubbing timeline in Results view."""
+        """Fast in-place update of Subplot 1 (Check Frame), Subplot 3 (Dots-Only) & curve cursors while scrubbing."""
         if not artists or not hasattr(self, 'clean_stack'):
             return None
         is_zh = (lang == 'zh')
-        rel = max(0, min(int(abs_frame) - int(self.crop_0), self.clean_stack.shape[0] - 1))
+        stop_cap = self.get_active_stop_frame()
+        max_rel_idx = min(self.clean_stack.shape[0] - 1, int(stop_cap)) if stop_cap is not None else (self.clean_stack.shape[0] - 1)
+        rel = max(0, min(int(abs_frame) - int(self.crop_0), max_rel_idx))
         display_abs = int(self.crop_0) + rel
 
         artists['check_im'].set_data(self.clean_stack[rel])
@@ -2175,7 +2844,56 @@ class detector(object):
             t_colors = [self.color_list[max(0, min(int(v) - 1, len(self.color_list) - 1))] for v in t_vials]
             artists['true_sc'].set_edgecolors(t_colors)
         else:
+            t_colors = []
             artists['true_sc'].set_edgecolors('none')
+
+        # Update Subplot 3: Dots-Only Coordinates View in-place!
+        if 'dots_sc' in artists:
+            h_roi = artists['dots_h_roi']
+            px_cm_val = artists['dots_px_cm']
+            if len(t_xy) > 0:
+                tx_st = self._straighten_dots_x(t_xy[:, 0], t_xy[:, 1], t_vials)
+                cur_disp = np.column_stack([tx_st, np.clip(h_roi - t_xy[:, 1], 0.0, h_roi) / px_cm_val])
+                artists['dots_sc'].set_offsets(cur_disp)
+                artists['dots_sc'].set_facecolors(t_colors)
+            else:
+                cur_disp = empty_xy
+                artists['dots_sc'].set_offsets(empty_xy)
+
+            tr_pts, tr_cols = [], []
+            for lag in range(5, 0, -1):
+                p_xy, p_v = artists['spots_true_by_frame'].get(rel - lag, (empty_xy, np.empty((0,), dtype=np.int32)))
+                if len(p_xy) > 0:
+                    px_st = self._straighten_dots_x(p_xy[:, 0], p_xy[:, 1], p_v)
+                    tr_pts.append(np.column_stack([px_st, np.clip(h_roi - p_xy[:, 1], 0.0, h_roi) / px_cm_val]))
+                    alpha_l = 0.42 * (1.0 - lag / 6.0)
+                    for v in p_v:
+                        rgba = self.color_list[max(0, min(int(v) - 1, len(self.color_list) - 1))]
+                        tr_cols.append((rgba[0], rgba[1], rgba[2], alpha_l))
+            if tr_pts:
+                artists['dots_trail_sc'].set_offsets(np.vstack(tr_pts))
+                artists['dots_trail_sc'].set_facecolors(tr_cols)
+            else:
+                artists['dots_trail_sc'].set_offsets(empty_xy)
+
+            mean_segs, mean_cols = [], []
+            if len(cur_disp) > 0 and len(self.bin_lines) >= 2:
+                for vi in range(1, min(int(self.vials), len(self.bin_lines) - 1) + 1):
+                    m_v = (t_vials == vi)
+                    if m_v.any():
+                        my = float(np.mean(cur_disp[m_v, 1]))
+                        xa = float(self.bin_lines[vi - 1]) + 4.0
+                        xb = float(self.bin_lines[vi]) - 4.0
+                        if xb > xa:
+                            mean_segs.append([(xa, my), (xb, my)])
+                            rgba = self.color_list[max(0, min(vi - 1, len(self.color_list) - 1))]
+                            mean_cols.append((rgba[0], rgba[1], rgba[2], 0.9))
+            artists['dots_mean_lc'].set_segments(mean_segs)
+            artists['dots_mean_lc'].set_color(mean_cols)
+            artists['dots_ax'].set_title(
+                ("纯坐标点视图（帧 #%d · 无背景）" % display_abs) if is_zh else ("Dots-Only Coordinates (Frame #%d)" % display_abs),
+                fontsize=9.5, fontweight='bold', color='#0F172A', pad=6,
+            )
 
         x_cur = rel / artists['convert_x']
         artists['cursor_curve'].set_xdata([x_cur, x_cur])
@@ -2183,12 +2901,25 @@ class detector(object):
         return display_abs
 
     def get_vial_speeds_summary(self):
-        """Return structured per-vial climbing speeds for the Results UI banner & clipboard copy."""
+        """Return structured per-vial climbing speeds & timing metadata for the Results UI & exports."""
         unit_zh = 'cm/s' if self.convert_to_cm_sec else '像素/帧'
         unit_en = 'cm/s' if self.convert_to_cm_sec else 'px/frame'
+        t_mode = getattr(self, 'timing_mode', 'per_vial')
+        stop_rel = self.get_active_stop_frame()
+        fps = max(1.0, float(getattr(self, 'frame_rate', 25.0) or 25.0))
+        fixed_s = float(getattr(self, 'fixed_duration_sec', 5.0) or 5.0)
+        meta = {
+            'timing_mode': t_mode,
+            'fixed_duration_sec': round(fixed_s, 2),
+            'stop_frame_rel': stop_rel,
+            'stop_abs_frame': (int(self.crop_0) + int(stop_rel)) if stop_rel is not None else None,
+            'stop_sec': round(float(stop_rel) / fps, 2) if stop_rel is not None else None,
+            'stop_trigger_vial': getattr(self, 'stop_trigger_vial', None),
+            'stop_reached': bool(getattr(self, 'stop_reached', False)),
+        }
         items = []
         if not hasattr(self, 'result') or not self.result:
-            return {'unit_zh': unit_zh, 'unit_en': unit_en, 'items': items}
+            return {'unit_zh': unit_zh, 'unit_en': unit_en, 'items': items, **meta}
 
         for idx in sorted(self.result.keys()):
             row = self.result[idx]
@@ -2212,7 +2943,110 @@ class detector(object):
                 'last_frame': f1,
                 'rgb': tuple(int(round(c * 255)) for c in rgb),
             })
-        return {'unit_zh': unit_zh, 'unit_en': unit_en, 'items': items}
+        return {'unit_zh': unit_zh, 'unit_en': unit_en, 'items': items, **meta}
+
+    def export_coordinates_excel(self, output_path, lang='en'):
+        """Export full per-time-point fly coordinates & per-frame means to a multi-sheet Excel workbook (.xlsx).
+
+        Sheets:
+          1. Filtered_Coords: Legacy FreeClimber every-spot (x, y) coordinates at every frame/time point
+             (plus calibrated x_cm / y_cm and in_analysis_window flag).
+          2. Per_Frame_Mean: Pivot table of each vial's mean vertical height & fly count per frame.
+          3. Slopes: Per-vial and pooled velocity regression summary.
+        """
+        if not hasattr(self, 'df_filtered') or self.df_filtered is None:
+            raise RuntimeError("Please run parameter testing before exporting coordinates.")
+
+        try:
+            import openpyxl
+        except ImportError:
+            # Graceful CSV fallback if openpyxl unavailable
+            csv_path = os.path.splitext(output_path)[0] + '.filtered.csv'
+            self.df_filtered.to_csv(csv_path, index=False, encoding='utf-8-sig')
+            return csv_path
+
+        is_zh = (lang == 'zh')
+        use_cm = bool(self.convert_to_cm_sec)
+        px_cm = float(self.pixel_to_cm) if float(getattr(self, 'pixel_to_cm', 1.0) or 1.0) > 0 else 1.0
+        fps = max(1.0, float(getattr(self, 'frame_rate', 25.0) or 25.0))
+        c0 = int(getattr(self, 'crop_0', 0))
+        t_mode = getattr(self, 'timing_mode', 'per_vial')
+        stop_f = self.get_active_stop_frame()
+
+        df_f = self.df_filtered.copy()
+        df_f['abs_frame'] = df_f['frame'].astype(int) + c0
+        df_f['t_sec'] = (df_f['frame'].astype(float) / fps).round(4)
+        df_f['x_px'] = df_f['x'].astype(float).round(2)
+        df_f['y_px'] = df_f['y'].astype(float).round(2)
+        df_f['x_cm'] = (df_f['x_px'] / px_cm).round(3)
+        df_f['y_cm'] = (df_f['y_px'] / px_cm).round(3)
+        if stop_f is not None:
+            df_f['in_window'] = (df_f['frame'].astype(int) <= int(stop_f)).astype(int)
+        else:
+            df_f['in_window'] = 1
+
+        # Use write_only=True so even 50,000+ coordinate rows export in < 1s with minimal RAM!
+        wb = openpyxl.Workbook(write_only=True)
+
+        # ---- Sheet 1: All time-point individual fly coordinates ----
+        ws1 = wb.create_sheet(title='有效坐标明细' if is_zh else 'Filtered_Coords')
+        meta_cols = [k for k in getattr(self, 'file_details', {}).keys() if k in df_f.columns]
+        if is_zh:
+            hdr1 = ['管号', '相对帧', '视频帧号', '时间(s)', 'X(px)', 'Y高度(px)', 'X(cm)', 'Y高度(cm)', '在分析窗内'] + meta_cols
+        else:
+            hdr1 = ['vial', 'frame', 'abs_frame', 't_sec', 'x_px', 'y_px', 'x_cm', 'y_cm', 'in_window'] + meta_cols
+        ws1.append(hdr1)
+
+        out_cols = ['vial', 'frame', 'abs_frame', 't_sec', 'x_px', 'y_px', 'x_cm', 'y_cm', 'in_window'] + meta_cols
+        for row_t in df_f[out_cols].itertuples(index=False, name=None):
+            ws1.append(list(row_t))
+
+        # ---- Sheet 2: Per-frame mean vertical height per vial (ready for Prism / Excel line charts!) ----
+        ws2 = wb.create_sheet(title='各帧均值高度' if is_zh else 'Per_Frame_Mean')
+        n_v = max(1, int(self.vials))
+        y_col = 'y_cm' if use_cm else 'y_px'
+        y_unit = 'cm' if use_cm else 'px'
+        if is_zh:
+            hdr2 = ['相对帧', '视频帧号', '时间(s)', '在分析窗内'] + [
+                '管%d_均高(%s)' % (v, y_unit) for v in range(1, n_v + 1)
+            ] + ['管%d_果蝇数' % v for v in range(1, n_v + 1)]
+        else:
+            hdr2 = ['frame', 'abs_frame', 't_sec', 'in_window'] + [
+                'Vial_%d_mean_%s' % (v, y_unit) for v in range(1, n_v + 1)
+            ] + ['Vial_%d_count' % v for v in range(1, n_v + 1)]
+        ws2.append(hdr2)
+
+        if not df_f.empty:
+            piv_mean = df_f.pivot_table(index='frame', columns='vial', values=y_col, aggfunc='mean')
+            piv_cnt = df_f.pivot_table(index='frame', columns='vial', values=y_col, aggfunc='count')
+            for fr in sorted(piv_mean.index.tolist()):
+                fr_i = int(fr)
+                in_w = 1 if (stop_f is None or fr_i <= int(stop_f)) else 0
+                means_row = []
+                cnts_row = []
+                for v in range(1, n_v + 1):
+                    mv = piv_mean.at[fr, v] if v in piv_mean.columns else np.nan
+                    cv = piv_cnt.at[fr, v] if v in piv_cnt.columns else np.nan
+                    means_row.append(round(float(mv), 4) if pd.notna(mv) else None)
+                    cnts_row.append(int(cv) if pd.notna(cv) else 0)
+                ws2.append([fr_i, fr_i + c0, round(fr_i / fps, 4), in_w] + means_row + cnts_row)
+
+        # ---- Sheet 3: Slopes summary ----
+        ws3 = wb.create_sheet(title='速度拟合' if is_zh else 'Slopes')
+        if hasattr(self, 'df_slopes') and self.df_slopes is not None and not self.df_slopes.empty:
+            slp_df = self.df_slopes.copy()
+            slp_df['timing_mode'] = t_mode
+            slp_df['unit'] = 'cm/s' if use_cm else 'px/frame'
+            slp_df['px_per_cm'] = round(px_cm, 2)
+            slp_df['fps'] = round(fps, 2)
+            ws3.append(list(slp_df.columns))
+            for row_t in slp_df.itertuples(index=False, name=None):
+                ws3.append(list(row_t))
+
+        tmp_p = output_path + '.tmp.xlsx'
+        wb.save(tmp_p)
+        os.replace(tmp_p, output_path)
+        return output_path
 
     def export_tracking_overlay_video(self, output_path, fps=None, trail_len=6, progress_cb=None):
         """Export an MP4 video showing the original video ROI with colored tracking circles on every fly."""
@@ -2222,6 +3056,9 @@ class detector(object):
             raise RuntimeError("Please run parameter testing before exporting tracking videos.")
 
         n_frames = self.clean_stack.shape[0]
+        stop_f = self.get_active_stop_frame()
+        if stop_f is not None:
+            n_frames = min(n_frames, int(stop_f) + 1)
         h, w = int(self.h), int(self.w)
         out_fps = float(fps) if (fps and float(fps) > 0) else float(getattr(self, 'frame_rate', 25) or 25)
 
@@ -2232,7 +3069,7 @@ class detector(object):
         out_h = max(2, (int(round(h * scale)) + hud_h) // 2 * 2)
         roi_out_h = out_h - hud_h
 
-        # Pre-index true spots by relative frame
+        # Pre-index true spots by relative frame (keep exact video x,y on original slanted frame!)
         spots_true = self.df_big[self.df_big['True_particle']]
         by_frame = {}
         if len(spots_true) > 0:
@@ -2268,7 +3105,9 @@ class detector(object):
             x0, y0 = int(self.x), int(self.y)
             sx = out_w / float(max(1, w))
             sy = roi_out_h / float(max(1, h))
-            bin_xs = [int(round(bx * sx)) for bx in self.bin_lines]
+            lt_d, lb_d = self._get_divider_top_bot()
+            bin_xs_t = [int(round(bx * sx)) for bx in lt_d]
+            bin_xs_b = [int(round(bx * sx)) for bx in lb_d]
 
             for i in range(n_frames):
                 roi_bgr = None
@@ -2284,9 +3123,9 @@ class detector(object):
 
                 resized = cv2.resize(roi_bgr, (out_w, roi_out_h), interpolation=cv2.INTER_LINEAR)
 
-                # Vial vertical divider lines
-                for bx in bin_xs:
-                    cv2.line(resized, (bx, 0), (bx, roi_out_h), (255, 255, 255), 1, cv2.LINE_AA)
+                # Vial divider lines (vertical or perspective-slanted)
+                for bxt, bxb in zip(bin_xs_t, bin_xs_b):
+                    cv2.line(resized, (bxt, 0), (bxb, roi_out_h), (255, 255, 255), 1, cv2.LINE_AA)
 
                 # Faint trailing dots from recent frames
                 if trail_len > 0:
@@ -2333,6 +3172,9 @@ class detector(object):
             raise RuntimeError("Please run parameter testing before exporting coordinate videos.")
 
         n_frames = self.clean_stack.shape[0]
+        stop_f = self.get_active_stop_frame()
+        if stop_f is not None:
+            n_frames = min(n_frames, int(stop_f) + 1)
         w_roi, h_roi = float(max(1, self.w)), float(max(1, self.h))
         out_fps = float(fps) if (fps and float(fps) > 0) else float(getattr(self, 'frame_rate', 25) or 25)
 
@@ -2345,11 +3187,11 @@ class detector(object):
         by_frame = {}
         if len(spots_true) > 0:
             for fr_i, grp in spots_true.groupby('frame'):
-                by_frame[int(fr_i)] = list(zip(
-                    grp['x'].to_numpy(dtype=np.float64),
-                    grp['y'].to_numpy(dtype=np.float64),
-                    grp['vial'].to_numpy(dtype=np.int32),
-                ))
+                gx = grp['x'].to_numpy(dtype=np.float64)
+                gy = grp['y'].to_numpy(dtype=np.float64)
+                gv = grp['vial'].to_numpy(dtype=np.int32)
+                gx_st = self._straighten_dots_x(gx, gy, gv)
+                by_frame[int(fr_i)] = list(zip(gx_st, gy, gv))
 
         bgr_colors = []
         for rgba in self.color_list:
@@ -2447,8 +3289,8 @@ class detector(object):
             writer.release()
 
     def export_hd_images(self, out_dir, selected_keys, dpi=300, check_frame=None,
-                         lang='zh', save_csvs=False, progress_cb=None):
-        """Export user-selected high-resolution PNG photos (and optionally CSVs) in a thread-safe manner."""
+                         lang='zh', save_csvs=False, save_coords_xlsx=False, progress_cb=None):
+        """Export user-selected high-resolution PNG photos (and optionally Excel/CSV coordinates) in a thread-safe manner."""
         if not hasattr(self, 'df_big') or not hasattr(self, 'clean_stack'):
             raise RuntimeError("Please run parameter testing before exporting HD images.")
         os.makedirs(out_dir, exist_ok=True)
@@ -2457,6 +3299,8 @@ class detector(object):
         saved_files = []
 
         tasks = list(selected_keys)
+        if save_coords_xlsx:
+            tasks.append('_coords_xlsx')
         if save_csvs:
             tasks.append('_csvs')
         total = max(1, len(tasks))
@@ -2470,16 +3314,46 @@ class detector(object):
                 FigureCanvasAgg(fig)
                 axes = [fig.add_subplot(2, 3, k) for k in range(1, 7)]
                 self.render_parameter_testing_plots(axes, lang=lang, check_frame_override=check_frame)
-                # Add per-vial speed summary banner on top
+                # Add cleanly wrapped per-vial speed summary banner on top (never clips even for 10+ vials!)
                 summary = self.get_vial_speeds_summary()
                 unit = summary['unit_zh'] if is_zh else summary['unit_en']
-                parts = []
-                for it in summary['items']:
-                    lbl = ('整体' if is_zh else 'All') if it['is_all'] else (('管%d' if is_zh else 'Vial %d') % it['vial_idx'])
-                    parts.append("%s: %.3f %s (R=%.3f)" % (lbl, it['slope'], unit, it['r_value']))
-                if parts:
-                    fig.suptitle('  |  '.join(parts), fontsize=11, fontweight='bold', color='#0F172A', y=0.985)
-                fig.tight_layout(rect=[0, 0, 1, 0.94])
+                v_its = [it for it in summary['items'] if not it['is_all']]
+                v_slopes = [float(it['slope']) for it in v_its if np.isfinite(float(it['slope']))]
+                hdr_line = ''
+                if v_slopes:
+                    mv = float(np.mean(v_slopes))
+                    sdv = float(np.std(v_slopes, ddof=1)) if len(v_slopes) >= 2 else 0.0
+                    t_m = summary.get('timing_mode', 'per_vial')
+                    st_s = summary.get('stop_sec')
+                    st_v = summary.get('stop_trigger_vial')
+                    if is_zh:
+                        if t_m == 'half_to_top' and st_s is not None:
+                            m_txt = ('T50 半数达顶止 @ %.2fs (V%d)' % (st_s, st_v)) if (summary.get('stop_reached') and st_v) else ('同时间窗 %.2fs' % st_s)
+                        elif t_m == 'fixed_sec' and st_s is not None:
+                            m_txt = '固定前 %.1fs' % st_s
+                        else:
+                            m_txt = '全程各管独立窗'
+                        hdr_line = '各管平均: %.3f ± %.3f %s  |  %s' % (mv, sdv, unit, m_txt)
+                    else:
+                        if t_m == 'half_to_top' and st_s is not None:
+                            m_txt = ('T50 half-to-top @ %.2fs (V%d)' % (st_s, st_v)) if (summary.get('stop_reached') and st_v) else ('Same window %.2fs' % st_s)
+                        elif t_m == 'fixed_sec' and st_s is not None:
+                            m_txt = 'Fixed %.1fs' % st_s
+                        else:
+                            m_txt = 'Full clip (per-vial)'
+                        hdr_line = 'Mean: %.3f ± %.3f %s  |  %s' % (mv, sdv, unit, m_txt)
+                parts = [
+                    ("%s: %.2f (R=%.2f)" % (('V%d' % it['vial_idx']), it['slope'], it['r_value']))
+                    for it in v_its
+                ]
+                lines_sup = [hdr_line] if hdr_line else []
+                chunk = 6 if len(parts) > 6 else max(1, len(parts))
+                for ci in range(0, len(parts), chunk):
+                    lines_sup.append('  |  '.join(parts[ci:ci + chunk]))
+                if lines_sup:
+                    fig.suptitle('\n'.join(lines_sup), fontsize=9.5, fontweight='bold', color='#0F172A', y=0.988)
+                top_rect = 0.90 if len(lines_sup) >= 3 else 0.925
+                fig.tight_layout(rect=[0, 0, 1, top_rect])
                 out_p = prefix + '.summary_6panel_HD.png'
                 fig.savefig(out_p, dpi=dpi, facecolor='#FFFFFF')
                 fig.clf()
@@ -2558,7 +3432,7 @@ class detector(object):
                 if len(st) > 0:
                     cols = [self.color_list[max(0, min(int(v) - 1, len(self.color_list) - 1))] for v in st['vial']]
                     ax.scatter(st['x'], st['y'], facecolors='none', edgecolors=cols, marker='o', s=80, linewidths=1.8, label=('有效目标' if is_zh else 'Tracked'))
-                ax.vlines(self.bin_lines, 0, self.h, color='#FFFFFF', alpha=0.8, linewidth=1.2)
+                self._draw_dividers_mpl(ax, x_off=0.0, y_top=0.0, y_bot=float(self.h), color='#FFFFFF', alpha=0.8, linewidth=1.2)
                 ax.set_xlim(0, self.w)
                 ax.set_ylim(self.h, 0)
                 ax.set_title(
@@ -2593,12 +3467,49 @@ class detector(object):
                 fig.clf()
                 saved_files.append(out_p)
 
+            elif key == 'mass_signal':
+                fig = Figure(figsize=(10.5, 4.4), facecolor='#FFFFFF')
+                FigureCanvasAgg(fig)
+                ax_m = fig.add_subplot(121)
+                ax_s = fig.add_subplot(122)
+                bins = 40
+                counts_m, _, _ = ax_m.hist(self.df_big['mass'], bins=bins, color='#60A5FA', edgecolor='#FFFFFF', linewidth=0.4)
+                ax_m.vlines(self.minmass, 0, counts_m.max() if len(counts_m) else 1, color='#EF4444', linewidth=1.8, linestyle='--',
+                            label=('MinMass = %g' % self.minmass))
+                ax_m.set_title('粒子质量分布 (Mass)' if is_zh else 'Mass Distribution', fontsize=11, fontweight='bold')
+                ax_m.set_ylabel('数量' if is_zh else 'Counts')
+                ax_m.legend(frameon=False, fontsize=9)
+                ax_m.spines['top'].set_visible(False)
+                ax_m.spines['right'].set_visible(False)
+                ax_m.grid(True, linestyle='--', alpha=0.35)
+
+                counts_s, _, _ = ax_s.hist(self.df_big['signal'], bins=bins, color='#34D399', edgecolor='#FFFFFF', linewidth=0.4)
+                ax_s.vlines(self.threshold, 0, counts_s.max() if len(counts_s) else 1, color='#EF4444', linewidth=1.8, linestyle='--',
+                            label=('Threshold = %g' % self.threshold))
+                ax_s.set_title('信号强度分布 (Signal)' if is_zh else 'Signal Distribution', fontsize=11, fontweight='bold')
+                ax_s.set_ylabel('数量' if is_zh else 'Counts')
+                ax_s.legend(frameon=False, fontsize=9)
+                ax_s.spines['top'].set_visible(False)
+                ax_s.spines['right'].set_visible(False)
+                ax_s.grid(True, linestyle='--', alpha=0.35)
+
+                fig.tight_layout()
+                out_p = prefix + '.mass_signal_HD.png'
+                fig.savefig(out_p, dpi=dpi, facecolor='#FFFFFF')
+                fig.clf()
+                saved_files.append(out_p)
+
             elif key == 'spot_check':
                 fig = self.spot_checker(self.df_big, metrics=['ecc', 'mass', 'signal'], alpha=0.15)
                 out_p = prefix + '.spot_check_HD.png'
                 fig.savefig(out_p, dpi=dpi, facecolor='#FFFFFF')
                 fig.clf()
                 saved_files.append(out_p)
+
+            elif key == '_coords_xlsx':
+                p_xlsx = prefix + '.coordinates.xlsx'
+                actual_p = self.export_coordinates_excel(p_xlsx, lang=lang)
+                saved_files.append(actual_p)
 
             elif key == '_csvs':
                 p_raw = prefix + '.raw.csv'

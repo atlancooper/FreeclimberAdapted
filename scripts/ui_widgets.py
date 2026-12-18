@@ -314,6 +314,11 @@ class SpeedSummaryBar(CardPanel):
         self.lbl_overall.SetForegroundColour(Theme.TEXT_MUTED)
         self.lbl_overall.SetBackgroundColour(Theme.SURFACE)
 
+        self.lbl_timing = wx.StaticText(self, label='')
+        self.lbl_timing.SetFont(Theme.font(8.0, bold=True))
+        self.lbl_timing.SetForegroundColour(wx.Colour(217, 119, 6))
+        self.lbl_timing.SetBackgroundColour(Theme.SURFACE)
+
         self.btn_copy = FlatButton(self, variant='ghost', size=wx.Size(72, 26))
         self.btn_export_imgs = FlatButton(self, variant='accent_soft', size=wx.Size(112, 26))
         self.btn_export_vids = FlatButton(self, variant='primary', size=wx.Size(112, 26))
@@ -325,8 +330,9 @@ class SpeedSummaryBar(CardPanel):
         if on_export_vids:
             self.btn_export_vids.Bind(wx.EVT_BUTTON, on_export_vids)
 
-        top_row.Add(self.lbl_title, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(10))
-        top_row.Add(self.lbl_mean, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(10))
+        top_row.Add(self.lbl_title, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        top_row.Add(self.lbl_mean, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        top_row.Add(self.lbl_timing, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
         top_row.Add(self.lbl_overall, 1, wx.ALIGN_CENTER_VERTICAL)
         top_row.Add(self.btn_copy, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(5))
         top_row.Add(self.btn_export_imgs, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(5))
@@ -400,6 +406,28 @@ class SpeedSummaryBar(CardPanel):
             self.lbl_overall.SetToolTip(tr_fn('tip_overall_badge'))
         else:
             self.lbl_overall.SetLabelText('')
+
+        # Timing mode badge (Full clip default | T50 half-to-top | Fixed N sec)
+        t_mode = summary.get('timing_mode', 'per_vial')
+        if t_mode == 'half_to_top':
+            sec = summary.get('stop_sec')
+            v_hit = summary.get('stop_trigger_vial')
+            reached = summary.get('stop_reached', False)
+            if reached and sec is not None and v_hit:
+                self.lbl_timing.SetLabelText(tr_fn('res_timing_t50_badge', sec=sec, v=v_hit))
+                self.lbl_timing.SetForegroundColour(wx.Colour(217, 119, 6))
+            elif sec is not None:
+                self.lbl_timing.SetLabelText(tr_fn('res_timing_t50_notop_badge', sec=sec))
+                self.lbl_timing.SetForegroundColour(Theme.TEXT_SECONDARY)
+            else:
+                self.lbl_timing.SetLabelText('')
+        elif t_mode == 'fixed_sec':
+            sec = summary.get('stop_sec') or summary.get('fixed_duration_sec', 5.0)
+            self.lbl_timing.SetLabelText(tr_fn('res_timing_fixed_badge', sec=sec))
+            self.lbl_timing.SetForegroundColour(wx.Colour(37, 99, 235))
+        else:
+            self.lbl_timing.SetLabelText(tr_fn('res_timing_pervial_badge'))
+            self.lbl_timing.SetForegroundColour(Theme.TEXT_SECONDARY)
 
         max_chip_w = self.FromDIP(78)
         max_chip_h = self.FromDIP(48)
@@ -606,6 +634,7 @@ class VideoTrimTimeline(wx.Panel):
         self._fps = 25.0
         self._start = 0
         self._end = 0
+        self._active_stop = None  # Optional Results-mode truncation end (T50 / Fixed N sec)
         self._current = 0
         self._check_frame = 0
 
@@ -625,9 +654,24 @@ class VideoTrimTimeline(wx.Panel):
         self._fps = float(fps) if fps and float(fps) > 0 else 25.0
         self._start = 0
         self._end = self._total
+        self._active_stop = None
         self._current = 0
         self._check_frame = min(int(self._fps * 2), max(0, self._total - 1))
         self.Refresh()
+
+    def set_active_stop(self, stop_end_frame=None):
+        """Visually truncate the blue analyzed bar at stop_end_frame (exclusive) in Results Mode 2/3,
+        while preserving the full underlying trim range [self._start, self._end] for ROI mode."""
+        if stop_end_frame is None or self._total <= 0:
+            new_stop = None
+        else:
+            clamped = max(self._start + 1, min(int(stop_end_frame), self._end))
+            new_stop = clamped if clamped < self._end else None
+        if new_stop != self._active_stop:
+            self._active_stop = new_stop
+            if self._active_stop is not None and self._current >= self._active_stop:
+                self._current = max(self._start, self._active_stop - 1)
+            self.Refresh()
 
     def set_fps(self, fps):
         if fps and float(fps) > 0:
@@ -719,10 +763,13 @@ class VideoTrimTimeline(wx.Panel):
             return
         self.CaptureMouse()
         if hit in ('start', 'end'):
+            self._active_stop = None
             self._dragging = hit
         else:
             self._dragging = 'playhead'
             f = min(self._total - 1, max(0, self._x_to_frame(pt.x)))
+            if self._active_stop is not None:
+                f = max(self._start, min(f, self._active_stop - 1))
             self._current = f
             if self._on_scrub is not None:
                 self._on_scrub(self._current)
@@ -768,6 +815,8 @@ class VideoTrimTimeline(wx.Panel):
                 self.Refresh()
         elif self._dragging == 'playhead':
             new_cur = max(0, min(f, self._total - 1))
+            if self._active_stop is not None:
+                new_cur = max(self._start, min(new_cur, self._active_stop - 1))
             if new_cur != self._current:
                 self._current = new_cur
                 if self._on_scrub is not None:
@@ -815,14 +864,29 @@ class VideoTrimTimeline(wx.Panel):
 
         sx = self._frame_to_x(self._start)
         ex = self._frame_to_x(self._end)
+        vis_end = self._active_stop if (self._active_stop is not None and self._active_stop < self._end) else self._end
+        vex = self._frame_to_x(vis_end)
         cx = self._frame_to_x(self._current)
         kx = self._frame_to_x(self._check_frame)
 
-        # Active kept clip region
-        active_w = max(2.0, ex - sx)
+        # If truncated by Mode 2 (T50) / Mode 3 (Fixed N sec), show full original clip lightly in muted gray
+        # so the bright blue bar strictly represents the actual analyzed 5-6s window!
+        if self._active_stop is not None and self._active_stop < self._end:
+            tail_w = max(1.0, ex - vex)
+            gc.SetBrush(wx.Brush(wx.Colour(226, 232, 240)))
+            gc.SetPen(wx.Pen(wx.Colour(148, 163, 184), 1, wx.PENSTYLE_SHORT_DASH))
+            gc.DrawRoundedRectangle(vex, ty, tail_w, th, float(d(3)))
+
+        # Active kept / analyzed clip region (blue bar)
+        active_w = max(2.0, vex - sx)
         gc.SetBrush(wx.Brush(Theme.ACCENT_FILL))
         gc.SetPen(wx.Pen(Theme.ACCENT, max(1, d(2))))
         gc.DrawRoundedRectangle(sx, ty, active_w, th, float(d(3)))
+
+        # Crisp stop-frame boundary line when truncated in Results mode
+        if self._active_stop is not None and self._active_stop < self._end:
+            gc.SetPen(wx.Pen(wx.Colour(239, 68, 68), max(2, d(2))))
+            gc.StrokeLine(vex, ty - float(d(5)), vex, ty + th + float(d(5)))
 
         # Check-frame amber diamond marker
         gc.SetBrush(wx.Brush(Theme.CHECK_MARK))
@@ -837,13 +901,17 @@ class VideoTrimTimeline(wx.Panel):
         path.CloseSubpath()
         gc.DrawPath(path)
 
-        # Left & Right trim handles
+        # Left & Right trim handles (mute right handle when Results Mode 2/3 truncates earlier at vex)
+        is_trunc = (self._active_stop is not None and self._active_stop < self._end)
         handle_w = float(d(10))
         handle_h = th + float(d(8))
         handle_y = ty - float(d(4))
         for part, hx in (('start', sx), ('end', ex)):
             is_hot = (self._dragging == part or self._hover_part == part)
-            fill = Theme.ACCENT_HOVER if is_hot else Theme.ACCENT
+            if part == 'end' and is_trunc and not is_hot:
+                fill = wx.Colour(148, 163, 184)
+            else:
+                fill = Theme.ACCENT_HOVER if is_hot else Theme.ACCENT
             gc.SetBrush(wx.Brush(fill))
             gc.SetPen(wx.Pen(wx.Colour(255, 255, 255), max(1, d(2))))
             gc.DrawRoundedRectangle(hx - handle_w / 2.0, handle_y, handle_w, handle_h, float(d(4)))

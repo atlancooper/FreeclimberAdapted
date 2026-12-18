@@ -32,7 +32,7 @@ matplotlib.rcParams['font.sans-serif'] = [
 matplotlib.rcParams['axes.unicode_minus'] = False
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.patches import Rectangle
+from matplotlib.patches import Rectangle, Polygon
 from matplotlib.lines import Line2D
 
 try:
@@ -133,11 +133,18 @@ class FreeClimber(object):
 
         _list1, _list2 = [], []
         for root, dirs, files in os.walk(folder):
+            dirs[:] = [
+                d for d in sorted(dirs)
+                if not is_hidden_path(os.path.join(root, d)) and not d.startswith('FreeClimber_Batch_')
+            ]
             for name in files:
+                full_p = os.path.join(root, name)
+                if is_hidden_path(full_p):
+                    continue
                 if dot_suffix_lower and name.lower().endswith(dot_suffix_lower):
-                    _list1.append(os.path.join(root, name))
+                    _list1.append(full_p)
                 elif not dot_suffix_lower and name.endswith(str(endswith)):
-                    _list1.append(os.path.join(root, name))
+                    _list1.append(full_p)
                 if undone and name.endswith('.slopes.csv'):
                     base = name[:-11]
                     _list2.append(os.path.normcase(os.path.join(root, base + dot_suffix)))
@@ -326,27 +333,62 @@ def run_batch(config_file, mode='all', custom_file=None, optimization_plots=Fals
 
 VIDEO_EXTENSIONS = ('.mp4', '.mov', '.avi', '.h264', '.mkv', '.m4v')
 _IGNORED_EXPORT_SUFFIXES = ('.tracking_overlay.mp4', '.dots_only.mp4', '.trimmed.mp4')
+_MIN_VIDEO_BYTES = 4096
+
+
+def is_hidden_path(path):
+    """Return True if a file or directory is hidden/system (macOS ._* AppleDouble, dotfiles, Windows Hidden/System)."""
+    name = os.path.basename(os.path.normpath(path))
+    if not name or name.startswith('.') or name.startswith('~$') or name.startswith('$'):
+        return True
+    if os.name == 'nt':
+        try:
+            import ctypes
+            attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
+            # 0x2 = FILE_ATTRIBUTE_HIDDEN, 0x4 = FILE_ATTRIBUTE_SYSTEM
+            if attrs != -1 and (attrs & 0x6):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def is_valid_source_video(path):
+    """Return True if path is a non-hidden, non-stub, non-exported source video file."""
+    if not path or not os.path.isfile(path) or is_hidden_path(path):
+        return False
+    low = os.path.basename(path).lower()
+    if not low.endswith(VIDEO_EXTENSIONS):
+        return False
+    if any(low.endswith(s) for s in _IGNORED_EXPORT_SUFFIXES):
+        return False
+    try:
+        if os.path.getsize(path) < _MIN_VIDEO_BYTES:
+            return False
+    except OSError:
+        return False
+    return True
 
 
 def discover_videos_in_folder(folder, recursive=False):
-    """Find valid source videos in a folder, skipping FreeClimber export clips & batch output dirs."""
+    """Find valid source videos in a folder, skipping hidden/system files, stubs, exports & batch output dirs."""
     if not folder or not os.path.isdir(folder):
         return []
     found = []
     if recursive:
         for root, dirs, files in os.walk(folder):
-            dirs[:] = [d for d in sorted(dirs) if not d.startswith('FreeClimber_Batch_')]
+            dirs[:] = [
+                d for d in sorted(dirs)
+                if not d.startswith('FreeClimber_Batch_') and not is_hidden_path(os.path.join(root, d))
+            ]
             for name in sorted(files):
-                low = name.lower()
-                if low.endswith(VIDEO_EXTENSIONS) and not any(low.endswith(s) for s in _IGNORED_EXPORT_SUFFIXES):
-                    found.append(os.path.join(root, name))
+                full = os.path.join(root, name)
+                if is_valid_source_video(full):
+                    found.append(full)
     else:
         for name in sorted(os.listdir(folder)):
             full = os.path.join(folder, name)
-            if not os.path.isfile(full):
-                continue
-            low = name.lower()
-            if low.endswith(VIDEO_EXTENSIONS) and not any(low.endswith(s) for s in _IGNORED_EXPORT_SUFFIXES):
+            if is_valid_source_video(full):
                 found.append(full)
     return found
 
@@ -361,20 +403,35 @@ def _save_batch_check_image(det, out_path, vid_idx, vid_name, roi_rect, vial_box
     slopes = [float(it['slope']) for it in vial_items if math.isfinite(float(it['slope']))]
     mean_v = (sum(slopes) / len(slopes)) if slopes else 0.0
     sd_v = (math.sqrt(sum((x - mean_v) ** 2 for x in slopes) / (len(slopes) - 1))) if len(slopes) >= 2 else 0.0
+    t_mode = summary.get('timing_mode', 'per_vial')
+    st_sec = summary.get('stop_sec')
+    st_v = summary.get('stop_trigger_vial')
 
     fig = Figure(figsize=(12.2, 8.2), dpi=130, facecolor='#FFFFFF')
     canvas = FigureCanvasAgg(fig)
     gs = fig.add_gridspec(2, 1, height_ratios=[1.35, 1.0], hspace=0.28, top=0.90, bottom=0.06, left=0.05, right=0.97)
 
     if is_zh:
-        banner = '#%02d  %s  |  %d 管  |  %.1f px/cm  |  区间 %d–%d 帧 (%d fps)  |  均值: %.3f ± %.3f %s' % (
-            vid_idx, vid_name, len(vial_items), px_cm, exp_start, exp_end, int(round(fps)), mean_v, sd_v, unit
+        if t_mode == 'half_to_top' and st_sec is not None:
+            mode_tag = ('T50 半数达顶止 %.2fs (V%d)' % (st_sec, st_v)) if (summary.get('stop_reached') and st_v) else ('同时间窗 %.2fs' % st_sec)
+        elif t_mode == 'fixed_sec' and st_sec is not None:
+            mode_tag = '固定前 %.1fs' % st_sec
+        else:
+            mode_tag = '全程独立窗'
+        banner = '#%02d  %s  |  %d 管  |  %.1f px/cm  |  %s  |  均值: %.3f ± %.3f %s' % (
+            vid_idx, vid_name, len(vial_items), px_cm, mode_tag, mean_v, sd_v, unit
         )
         t1 = '果蝇管自动框选验证（实验起点第 %d 帧 · 红框=ROI · 绿框=各独立果蝇管）' % exp_start
         t2 = '粒子追踪检查帧 #%d（彩圈=有效识别果蝇 · 蓝+=过滤噪点）' % check_frame
     else:
-        banner = '#%02d  %s  |  %d vials  |  %.1f px/cm  |  Frames %d–%d (%d fps)  |  Mean: %.3f ± %.3f %s' % (
-            vid_idx, vid_name, len(vial_items), px_cm, exp_start, exp_end, int(round(fps)), mean_v, sd_v, unit
+        if t_mode == 'half_to_top' and st_sec is not None:
+            mode_tag = ('T50 half-to-top %.2fs (V%d)' % (st_sec, st_v)) if (summary.get('stop_reached') and st_v) else ('Same window %.2fs' % st_sec)
+        elif t_mode == 'fixed_sec' and st_sec is not None:
+            mode_tag = 'Fixed %.1fs' % st_sec
+        else:
+            mode_tag = 'Full clip'
+        banner = '#%02d  %s  |  %d vials  |  %.1f px/cm  |  %s  |  Mean: %.3f ± %.3f %s' % (
+            vid_idx, vid_name, len(vial_items), px_cm, mode_tag, mean_v, sd_v, unit
         )
         t1 = 'Vial Detection Check (Experiment Start Frame #%d · Red=ROI · Green=Detected Vials)' % exp_start
         t2 = 'Tracked Spots Check Frame #%d (Colored Circles=Accepted Flies · Blue +=Filtered)' % check_frame
@@ -388,11 +445,15 @@ def _save_batch_check_image(det, out_path, vid_idx, vid_name, roi_rect, vial_box
         ax1.imshow(img_full)
     ax1.add_patch(Rectangle((rx, ry), max(1, rw), max(1, rh), fill=False, ec='#EF4444', lw=2.2, zorder=5))
     if vial_boxes_abs:
-        for i_v, (xl, xr) in enumerate(vial_boxes_abs, start=1):
-            ax1.add_patch(Rectangle((xl, ry), max(1, xr - xl), max(1, rh),
-                                    fill=False, ec='#10B981', lw=1.6, ls='--', zorder=4))
+        for i_v, b_raw in enumerate(vial_boxes_abs, start=1):
+            xl_t, xr_t, xl_b, xr_b = detector.unpack_vial_box(b_raw)
+            poly = Polygon(
+                [(xl_t, ry), (xr_t, ry), (xr_b, ry + rh), (xl_b, ry + rh)],
+                closed=True, fill=False, ec='#10B981', lw=1.6, ls='--', zorder=4,
+            )
+            ax1.add_patch(poly)
             ax1.text(
-                (xl + xr) / 2.0, ry + 12, 'V%d' % i_v,
+                0.5 * (xl_t + xr_t), ry + 12, 'V%d' % i_v,
                 ha='center', va='top', fontsize=8.0, fontweight='bold', color='#FFFFFF', zorder=6,
                 bbox=dict(boxstyle='round,pad=0.18', fc='#10B981', ec='none', alpha=0.90),
             )
@@ -432,12 +493,18 @@ def _save_batch_check_image(det, out_path, vid_idx, vid_name, roi_rect, vial_box
                         col = tuple(c / 255.0 for c in item['rgb'])
                         ax2.scatter(pts['x'], pts['y'], s=52, facecolors='none', edgecolors=[col], linewidths=1.6, zorder=4)
 
+    # Draw slanted or vertical vial divider lines on Panel 2
+    det._draw_dividers_mpl(ax2, x_off=0.0, y_top=0.0, y_bot=float(H_c), color='#FFFFFF', alpha=0.65, linewidth=0.9)
+    ax2.set_xlim(0, W_c)
+    ax2.set_ylim(H_c, 0)
+
     # Annotate each vial's computed velocity cleanly along the bottom of Panel 2
     v_boxes_rel = getattr(det, 'vial_boxes', None)
     compact = len(vial_items) >= 7
     for idx_i, item in enumerate(vial_items):
         if v_boxes_rel and idx_i < len(v_boxes_rel):
-            xc = 0.5 * (v_boxes_rel[idx_i][0] + v_boxes_rel[idx_i][1])
+            xl_t, xr_t, xl_b, xr_b = detector.unpack_vial_box(v_boxes_rel[idx_i])
+            xc = 0.5 * (xl_b + xr_b)
         else:
             xc = (idx_i + 0.5) * (W_c / float(max(1, len(vial_items))))
         col = tuple(c / 255.0 for c in item['rgb'])
@@ -497,6 +564,8 @@ def _write_batch_excel(excel_path, summary_rows, detail_rows, unit_str='cm/s', l
             ('标准差 SD', 'sd', 'f3'),
             ('合池拟合 (%s)' % unit_str, 'pooled', 'f3'),
             ('合池 R', 'pooled_r', 'f3'),
+            ('检测模式', 'timing_mode', 'str'),
+            ('截止时间 (s)', 'stop_sec', 'f2'),
             ('管数', 'vials', 'int'),
             ('比例尺 (px/cm)', 'px_cm', 'f2'),
             ('帧率 (fps)', 'fps', 'int'),
@@ -505,6 +574,7 @@ def _write_batch_excel(excel_path, summary_rows, detail_rows, unit_str='cm/s', l
             ('状态', 'status', 'str'),
             ('序号', 'no', 'int'),
             ('识别截图', 'check_image', 'str'),
+            ('坐标表文件', 'coords_file', 'str'),
             ('备注', 'note', 'str'),
         ]
         corner_lbl = '指标 \\ 视频'
@@ -514,6 +584,8 @@ def _write_batch_excel(excel_path, summary_rows, detail_rows, unit_str='cm/s', l
             ('SD (%s)' % unit_str, 'sd', 'f3'),
             ('Pooled (%s)' % unit_str, 'pooled', 'f3'),
             ('Pooled_R', 'pooled_r', 'f3'),
+            ('Timing_Mode', 'timing_mode', 'str'),
+            ('Stop_Time (s)', 'stop_sec', 'f2'),
             ('Vials', 'vials', 'int'),
             ('Scale (px/cm)', 'px_cm', 'f2'),
             ('FPS', 'fps', 'int'),
@@ -522,6 +594,7 @@ def _write_batch_excel(excel_path, summary_rows, detail_rows, unit_str='cm/s', l
             ('Status', 'status', 'str'),
             ('No.', 'no', 'int'),
             ('Check_Image', 'check_image', 'str'),
+            ('Coords_File', 'coords_file', 'str'),
             ('Note', 'note', 'str'),
         ]
         corner_lbl = 'Metric \\ Video'
@@ -700,12 +773,14 @@ def _write_batch_excel(excel_path, summary_rows, detail_rows, unit_str='cm/s', l
 
 
 def run_auto_batch(video_files, base_folder=None, vial_width_cm=2.5, config_file=None,
-                   spot_params=None, lang='en', progress_cb=None, stop_event=None):
+                   spot_params=None, timing_mode='per_vial', fixed_duration_sec=5.0, export_coords=False,
+                   lang='en', progress_cb=None, stop_event=None):
     """Smart sequential batch processor:
       - Accepts a folder's videos or an arbitrary subset of selected videos.
       - Creates a new timestamped subfolder inside `base_folder`.
       - Processes videos one by one (Auto-Detect Vials + Width Calibration + Auto Landing-Frame Trim,
-        or optional fixed .cfg mode).
+        or optional fixed .cfg mode), supporting `per_vial` (default), `half_to_top` (T50), and `fixed_sec`.
+      - Optionally exports per-video full coordinate Excel & legacy CSV tables into `coordinates/`.
       - Immediately saves each video's verification check PNG AND atomically updates `batch_results.xlsx`
         after every video, so stopping mid-batch preserves 100% of completed results ("做到哪是哪").
     """
@@ -724,7 +799,21 @@ def run_auto_batch(video_files, base_folder=None, vial_width_cm=2.5, config_file
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = os.path.join(base_folder, 'FreeClimber_Batch_%s' % stamp)
     os.makedirs(out_dir, exist_ok=True)
+    coords_dir = os.path.join(out_dir, 'coordinates') if export_coords else None
+    if coords_dir:
+        os.makedirs(coords_dir, exist_ok=True)
     excel_path = os.path.join(out_dir, 'batch_results.xlsx')
+    tm_raw = str(timing_mode or 'per_vial').strip().lower()
+    if tm_raw in ('half_to_top', 't50', 'first_to_top', 'half'):
+        tm = 'half_to_top'
+    elif tm_raw in ('fixed_sec', 'fixed', 'fixed_time'):
+        tm = 'fixed_sec'
+    else:
+        tm = 'per_vial'
+    try:
+        fixed_sec = max(0.5, float(fixed_duration_sec))
+    except Exception:
+        fixed_sec = 5.0
 
     def _emit(current, tot, msg, stage_dir=out_dir):
         if progress_cb is not None:
@@ -842,6 +931,8 @@ def run_auto_batch(video_files, base_folder=None, vial_width_cm=2.5, config_file
                     'naming_convention=%r' % stem, 'path_project=%r' % out_dir.replace('\\', '/'),
                     'file_suffix=%r' % suffix, 'convert_to_cm_sec=True',
                     'trim_outliers=%s' % str(trim_outliers),
+                    'timing_mode=%r' % tm,
+                    'fixed_duration_sec=%s' % fixed_sec,
                     'vial_boxes=%r' % vial_boxes_rel, 'debug=False',
                 ]
             else:
@@ -858,8 +949,16 @@ def run_auto_batch(video_files, base_folder=None, vial_width_cm=2.5, config_file
                     exp_end = n_frames
                 check_f = max(exp_start, min(int(cfg_vals.get('check_frame', exp_start + int(fps * 2))), exp_end - 1))
                 vb = cfg_vals.get('vial_boxes')
-                vial_boxes_rel = [[int(b[0]), int(b[1])] for b in vb] if isinstance(vb, (list, tuple)) and len(vb) == n_vials else None
-                vial_boxes_abs = [(rx + b[0], rx + b[1]) for b in vial_boxes_rel] if vial_boxes_rel else None
+                if isinstance(vb, (list, tuple)) and len(vb) == n_vials:
+                    vial_boxes_rel = [
+                        [int(round(v)) for v in detector.unpack_vial_box(b)] for b in vb
+                    ]
+                    vial_boxes_abs = [
+                        (rx + b[0], rx + b[1], rx + b[2], rx + b[3]) for b in vial_boxes_rel
+                    ]
+                else:
+                    vial_boxes_rel = None
+                    vial_boxes_abs = None
                 conv_cm = bool(cfg_vals.get('convert_to_cm_sec', True))
                 thr_raw = cfg_vals.get('threshold', 'auto')
                 thr_str = '"auto"' if str(thr_raw).lower() == 'auto' else str(thr_raw)
@@ -887,6 +986,8 @@ def run_auto_batch(video_files, base_folder=None, vial_width_cm=2.5, config_file
                     'file_suffix=%r' % suffix,
                     'convert_to_cm_sec=%s' % str(conv_cm),
                     'trim_outliers=%s' % str(bool(cfg_vals.get('trim_outliers', False))),
+                    'timing_mode=%r' % tm,
+                    'fixed_duration_sec=%s' % fixed_sec,
                     'vial_boxes=%r' % vial_boxes_rel,
                     'debug=False',
                 ]
@@ -909,11 +1010,28 @@ def run_auto_batch(video_files, base_folder=None, vial_width_cm=2.5, config_file
 
             img_fname = '%02d_%s_check.png' % (idx, stem)
             img_path = os.path.join(out_dir, img_fname)
+            stop_rel_b = det.get_active_stop_frame()
+            check_f_disp = min(check_f, exp_start + int(stop_rel_b)) if stop_rel_b is not None else check_f
             _save_batch_check_image(
                 det, img_path, idx, vid_name, (rx, ry, rw, rh), vial_boxes_abs,
-                exp_start, exp_end, check_f, summary, px_cm, fps, lang=lang,
+                exp_start, exp_end, check_f_disp, summary, px_cm, fps, lang=lang,
             )
 
+            coords_rel = ''
+            if export_coords and coords_dir:
+                c_xlsx_name = '%02d_%s.coordinates.xlsx' % (idx, stem)
+                c_xlsx_path = os.path.join(coords_dir, c_xlsx_name)
+                det.export_coordinates_excel(c_xlsx_path, lang=lang)
+                c_csv_path = os.path.join(coords_dir, '%02d_%s.filtered.csv' % (idx, stem))
+                det.df_filtered.to_csv(c_csv_path, index=False)
+                coords_rel = os.path.join('coordinates', c_xlsx_name)
+
+            if tm == 'half_to_top':
+                mode_disp = 'T50半数达顶止' if is_zh else 'half_to_top'
+            elif tm == 'fixed_sec':
+                mode_disp = ('固定前%.1fs' % fixed_sec) if is_zh else ('fixed_%.1fs' % fixed_sec)
+            else:
+                mode_disp = '全程独立窗' if is_zh else 'per_vial'
             summary_rows.append({
                 'no': idx,
                 'video': vid_name,
@@ -923,12 +1041,15 @@ def run_auto_batch(video_files, base_folder=None, vial_width_cm=2.5, config_file
                 'sd': round(sd_v, 4) if sd_v is not None else None,
                 'pooled': round(float(all_item['slope']), 4) if all_item else None,
                 'pooled_r': round(float(all_item['r_value']), 4) if all_item else None,
+                'timing_mode': mode_disp,
+                'stop_sec': summary.get('stop_sec'),
                 'px_cm': round(px_cm, 2),
                 'fps': int(round(fps)),
                 'start_frame': exp_start,
                 'end_frame': exp_end,
                 'vial_speeds': vial_speeds,
                 'check_image': img_fname,
+                'coords_file': coords_rel,
                 'note': '',
             })
             for it in vial_items:
@@ -969,8 +1090,9 @@ def run_auto_batch(video_files, base_folder=None, vial_width_cm=2.5, config_file
             summary_rows.append({
                 'no': idx, 'video': vid_name, 'status': 'FAILED', 'vials': 0,
                 'mean': None, 'sd': None, 'pooled': None, 'pooled_r': None,
+                'timing_mode': tm, 'stop_sec': None,
                 'px_cm': None, 'fps': None, 'start_frame': None, 'end_frame': None,
-                'vial_speeds': [], 'check_image': fail_img, 'note': err_msg[:200],
+                'vial_speeds': [], 'check_image': fail_img, 'coords_file': '', 'note': err_msg[:200],
             })
             saved_excel = _write_batch_excel(excel_path, summary_rows, detail_rows, unit_str=unit_str, lang=lang)
             if is_zh:
